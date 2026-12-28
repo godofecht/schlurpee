@@ -1,0 +1,266 @@
+extern "C" {
+    function log10(x: f64) -> f64
+    function log(x: f64) -> f64
+    function sqrt(x: f64) -> f64
+    function floor(x: f64) -> f64
+    function fabs(x: f64) -> f64
+}
+export function inverseComb(x: ptr<f64>, y: ptr<f64>, n: i32, d: i32, g: f64)
+{
+    for i in 0..n {
+        y[i] = x[i]
+        if i >= d {
+            y[i] = x[i] - g * y[i - d]
+        }
+    }
+}
+
+export function logPower(z: ptr<f64>, p: ptr<f64>, n: i32)
+{
+    for i in 0 to n {
+        let a = z[2*i]
+        let b = z[2*i+1]
+        p[i] = log(sqrt(a*a+b*b)+1e-12)
+    }
+}
+
+export function siSdr(x: ptr<f64>, y: ptr<f64>, n: i32) -> f64
+{
+    let mut xy: f64 = 0.0
+    let mut yy: f64 = 0.0
+    for i in 0 to n {
+        xy = xy + x[i]*y[i]
+        yy = yy + y[i]*y[i]
+    }
+    if yy < 1e-20 { yy = 1e-20 }
+    let gain = xy/yy
+    let mut energy: f64 = 0.0
+    let mut noise: f64 = 0.0
+    for i in 0 to n {
+        let a = gain*y[i]
+        let b = x[i]-a
+        energy = energy + a*a
+        noise = noise + b*b
+    }
+    return 10.0*log10(energy/(noise+1e-20)+1e-20)
+}
+
+export function fadeMask(x: ptr<f64>, y: ptr<f64>, n: i32, w: i32)
+{
+    let mut acc: f64 = 0.0
+    for i in 0 to n+w/2 {
+        if i < n { acc = acc+x[i] }
+        if i >= w { acc = acc-x[i-w] }
+        let j = i-w+w/2+1
+        if j >= 0 && j < n { y[j] = acc/(w as f64) }
+    }
+}
+
+export function masks(p: ptr<f64>, k: i32, bins: i32, frames: i32, lo: i32, hi: i32)
+{
+    let stride = frames*bins
+    if hi > lo && hi < bins {
+        for s in 0 to k {
+            for t in 0 to frames {
+                let a = s*stride+t
+                let mut total: f64 = 0.0
+                for f in lo to hi { total = total+p[a+f*frames] }
+                for f in hi to bins { p[a+f*frames] = total/((hi-lo) as f64) }
+            }
+        }
+    }
+    for i in 0 to stride {
+        let mut total: f64 = 1e-20
+        for s in 0 to k { total = total+p[s*stride+i] }
+        for s in 0 to k { p[s*stride+i] = p[s*stride+i]/total }
+    }
+}
+
+export function filterPass(x: ptr<f64>, sos: ptr<f64>, zi: ptr<f64>, n: i32, sections: i32, reverse: i32)
+{
+    let mut first = x[0]
+    if reverse == 1 { first = x[n-1] }
+    for k in 0 to sections {
+        let j = 6*k
+        let mut a = zi[2*k]*first
+        let mut b = zi[2*k+1]*first
+        for pos in 0 to n {
+            let mut i = pos
+            if reverse == 1 { i = n-1-pos }
+            let v = x[i]
+            let y = sos[j]*v+a
+            a = sos[j+1]*v-sos[j+4]*y+b
+            b = sos[j+2]*v-sos[j+5]*y
+            x[i] = y
+        }
+    }
+}
+
+# Interleaved complex arrays, one frequency at a time.
+export function predict(y: ptr<f64>, x: ptr<f64>, g: ptr<f64>, channels: i32, frames: i32, taps: i32, delay: i32)
+{
+    for c in 0 to channels {
+        for k in 0 to taps*channels {
+            let shift = delay+k/channels
+            let a = 2*(k*channels+c)
+            let re = g[a]
+            let im = g[a+1]
+            if shift < frames {
+                for t in shift to frames {
+                    let i = 2*(c*frames+t)
+                    let j = 2*((k%channels)*frames+t-shift)
+                    x[i] = x[i] - (re*y[j]+im*y[j+1])
+                    x[i+1] = x[i+1] - (re*y[j+1]-im*y[j])
+                }
+            }
+        }
+    }
+}
+
+export function modeIndex(pc: ptr<f64>, bass: ptr<f64>, steps: ptr<f64>, result: ptr<f64>)
+{
+    let mut best: f64 = -1.0
+    let mut parent: i32 = 0
+    let mut total: f64 = 0.0
+    for r in 0 to 12 {
+        total = total+pc[r]
+        let mut score: f64 = 0.0
+        for j in 0 to 7 {
+            let p = (r+(steps[j] as i32))%12
+            score = score+pc[p]
+        }
+        if score >= best {
+            best = score
+            parent = r
+        }
+    }
+    let mut weight: f64 = -1.0
+    for j in 0 to 7 {
+        let p = (parent+(steps[j] as i32))%12
+        if pc[p]+bass[p] > weight {
+            weight = pc[p]+bass[p]
+            result[0] = p as f64
+            result[1] = j as f64
+        }
+    }
+    result[2] = parent as f64
+    result[3] = 0.0
+    if total > 0.0 { result[3] = (total-best)/total }
+}
+
+export function foldCqt(x: ptr<f64>, out: ptr<f64>, bins: i32, frames: i32)
+{
+    for k in 0 to bins {
+        let pitch = ((k+1)/3)%12
+        for t in 0 to frames {
+            let j = pitch*frames+t
+            out[j] = out[j]+x[k*frames+t]
+        }
+    }
+    for t in 0 to frames {
+        let mut peak: f64 = 0.0
+        for k in 0 to 12 {
+            if out[k*frames+t] > peak { peak = out[k*frames+t] }
+        }
+        if peak > 0.0 {
+            for k in 0 to 12 { out[k*frames+t] = out[k*frames+t]/peak }
+        }
+    }
+}
+
+# Quadratic interpolation of local log-magnitude peaks.
+export function peaks(x: ptr<f64>, hist: ptr<f64>, out: ptr<f64>, low: ptr<f64>, frames: i32, bins: i32, hz: f64, tuning: f64)
+{
+    for t in 0 to frames {
+        let mut maximum: f64 = 0.0
+        let mut bass: f64 = 0.0
+        for k in 2 to bins-1 {
+            let i = t*bins+k
+            let a = x[i-1]
+            let b = x[i]
+            let c = x[i+1]
+            if b > a && b >= c && b > 1e-9 {
+                let l = log(a+1e-12)
+                let m = log(b)
+                let r = log(c+1e-12)
+                let delta = 0.5*(l-r)/(l+r-2.0*m)
+                let freq = ((k as f64)+delta)*hz
+                if freq >= 32.0 && freq < 4200.0 {
+                    let pitch = 69.0+12.0*log(freq/440.0)/log(2.0)
+                    let h = (floor(100.0*(pitch-floor(pitch+0.5)+0.5)) as i32)%100
+                    hist[h] = hist[h]+b
+                    let j = (floor(pitch-tuning+0.5) as i32)%12
+                    let idx = j*frames+t
+                    out[idx] = out[idx]+b
+                    if out[idx] > maximum { maximum = out[idx] }
+                    if freq < 261.63 {
+                        low[idx] = low[idx]+b
+                        if low[idx] > bass { bass = low[idx] }
+                    }
+                }
+            }
+        }
+        for k in 0 to 12 {
+            let j = k*frames+t
+            if maximum > 0.0 { out[j] = out[j]/maximum }
+            if bass > 0.0 { low[j] = low[j]/bass }
+        }
+    }
+}
+
+export function beatLag(x: ptr<f64>, n: i32, rate: f64) -> f64
+{
+    let mut best: f64 = 0.0
+    let mut bpm: f64 = 0.0
+    for d in 2 to 100 {
+        let speed = rate*60.0/(d as f64)
+        if speed >= 55.0 && speed <= 210.0 && d < n {
+            let mut score: f64 = 0.0
+            for i in d to n { score = score+x[i]*x[i-d] }
+            score = score/(1.0+fabs(log(speed/120.0)))
+            if score > best {
+                best = score
+                bpm = speed
+            }
+        }
+    }
+    return bpm
+}
+
+export function inversePower(x: ptr<f64>, power: ptr<f64>, bins: i32, channels: i32, frames: i32)
+{
+    let mut peak: f64 = 0.0
+    for f in 0 to bins {
+        for t in 0 to frames {
+            let mut sum: f64 = 0.0
+            for c in 0 to channels {
+                let i = 2*((f*channels+c)*frames+t)
+                sum = sum+x[i]*x[i]+x[i+1]*x[i+1]
+            }
+            let v = sum/(channels as f64)
+            power[f*frames+t] = v
+            if v > peak { peak = v }
+        }
+    }
+    let eps = peak*1e-10
+    for i in 0 to bins*frames {
+        if eps == 0.0 {
+            power[i] = 1.0
+        } else {
+            if power[i] < eps { power[i] = eps }
+            power[i] = 1.0/power[i]
+        }
+    }
+}
+
+export function noteProfile(notes: ptr<f64>, pc: ptr<f64>, bass: ptr<f64>, count: i32)
+{
+    for i in 0 to count {
+        let j = i*4
+        if notes[j+3] == 0.0 {
+            let p = (notes[j] as i32)%12
+            pc[p] = pc[p]+notes[j+1]*notes[j+2]
+            if notes[j] < 60.0 { bass[p] = bass[p]+notes[j+1] }
+        }
+    }
+}
