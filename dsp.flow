@@ -1,4 +1,9 @@
 extern "C" {
+    function cos(x: f64) -> f64
+    function sin(x: f64) -> f64
+    function tan(x: f64) -> f64
+    function exp(x: f64) -> f64
+    function nearbyint(x: f64) -> f64
     function log10(x: f64) -> f64
     function log(x: f64) -> f64
     function sqrt(x: f64) -> f64

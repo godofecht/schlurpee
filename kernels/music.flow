@@ -1,0 +1,194 @@
+# One constant-Q octave. The normalized wavelets repeat after each decimation.
+export function octaveBank(bank: ptr<f64>, lengths: ptr<f64>, n: i32, bins: i32, base: f64, q: f64)
+{
+    let tau: f64 = 6.283185307179586
+    for k in 0 to bins {
+        let f = base*exp(log(2.0)*(k as f64)/(bins as f64))
+        let length = q/f
+        lengths[k] = length
+        let first = floor(-0.5*length)
+        let count = (floor(0.5*length)-first) as i32
+        let offset = k*n+(n-count)/2
+        if count > 1 && count <= n {
+            for j in 0 to count {
+                let w = (1.0-cos(tau*(j as f64)/(count as f64)))/(count as f64)
+                let angle = tau*f*(first+(j as f64))
+                let i = 2*(offset+j)
+                bank[i] = w*cos(angle)
+                bank[i+1] = w*sin(angle)
+            }
+        }
+    }
+}
+
+export function projectOctave(z: ptr<f64>, bank: ptr<f64>, threshold: ptr<f64>, out: ptr<f64>, bands: i32, frames: i32, bins: i32)
+{
+    for k in 0 to bands {
+        for b in 0 to bins {
+            let idx = 2*(k*bins+b)
+            let re = bank[idx]
+            let im = bank[idx+1]
+            if re*re+im*im >= threshold[k] {
+                for t in 0 to frames {
+                    let j = 2*(b*frames+t)
+                    let i = 2*(k*frames+t)
+                    out[i] = out[i]+re*z[j]-im*z[j+1]
+                    out[i+1] = out[i+1]+im*z[j]+re*z[j+1]
+                }
+            }
+        }
+    }
+}
+
+export function onsetEnergy(x: ptr<f64>, onset: ptr<f64>, n: i32, count: i32)
+{
+    let mut previous: f64 = 0.0
+    for j in 0 to count {
+        let mut sum: f64 = 0.0
+        let mut stop = (j+1)*512
+        if stop > n { stop = n }
+        for i in j*512 to stop { sum = sum+x[i]*x[i] }
+        let current = sqrt(sum)
+        if j > 0 && current > previous { onset[j-1] = current-previous }
+        previous = current
+    }
+}
+
+export function pitchCandidates(s: ptr<f64>, level: ptr<f64>, freq: ptr<f64>, frames: i32, bins: i32, hz: f64) -> i32
+{
+    let mut count = 0
+    for t in 0 to frames {
+        let mut peak: f64 = 0.0
+        for k in 0 to bins {
+            if s[t*bins+k] > peak { peak = s[t*bins+k] }
+        }
+        for k in 1 to bins-1 {
+            let i = t*bins+k
+            let x = s[i]
+            let f = hz*(k as f64)
+            if f >= 150.0 && f < 4000.0 && x > 0.1*peak && x > s[i-1] && x >= s[i+1] {
+                let b = 0.5*(s[i+1]-s[i-1])
+                let a = s[i+1]+s[i-1]-2.0*x
+                let delta = -b/a
+                level[count] = x+0.5*b*delta
+                freq[count] = f+hz*delta
+                count = count+1
+            }
+        }
+    }
+    return count
+}
+
+export function pitchHistogram(level: ptr<f64>, freq: ptr<f64>, tmp: ptr<f64>, hist: ptr<f64>, count: i32) -> f64
+{
+    if count == 0 { return 0.0 }
+    for i in 0 to count { tmp[i] = level[i] }
+    let cutoff = middleValue(tmp,count)
+    for i in 0 to count {
+        if level[i] >= cutoff {
+            let semitones = 12.0*log(freq[i]/440.0)/log(2.0)
+            let k = (floor(100.0*(semitones-floor(semitones+0.5)+0.5)) as i32)%100
+            hist[k] = hist[k]+1.0
+        }
+    }
+    let mut best = 0
+    for i in 1 to 100 {
+        if hist[i] > hist[best] { best = i }
+    }
+    return ((best-50) as f64)/100.0
+}
+
+function melFrequency(i: i32, top: f64) -> f64
+{
+    let m = top*(i as f64)/129.0
+    if m < 15.0 { return m*200.0/3.0 }
+    return 1000.0*exp((m-15.0)*log(6.4)/27.0)
+}
+
+export function melOnset(s: ptr<f64>, mel: ptr<f64>, tmp: ptr<f64>, out: ptr<f64>, frames: i32, bins: i32, sr: f64)
+{
+    let top = 15.0+27.0*log(sr/2000.0)/log(6.4)
+    let hz = sr/(2.0*((bins-1) as f64))
+    let mut peak: f64 = -100.0
+    for b in 0 to 128 {
+        let lo = melFrequency(b,top)
+        let mid = melFrequency(b+1,top)
+        let hi = melFrequency(b+2,top)
+        let start = (floor(lo/hz) as i32)+1
+        let mut stop = (floor(hi/hz) as i32)+1
+        if stop > bins { stop = bins }
+        for t in 0 to frames {
+            let mut sum: f64 = 0.0
+            for k in start to stop {
+                let f = (k as f64)*hz
+                let mut weight = (f-lo)/(mid-lo)
+                if f > mid { weight = (hi-f)/(hi-mid) }
+                let v = s[t*bins+k]
+                sum = sum+v*v*weight
+            }
+            let mut energy = sum*2.0/(hi-lo)
+            if energy < 1e-10 { energy = 1e-10 }
+            let db = 10.0*log10(energy)
+            mel[t*128+b] = db
+            if db > peak { peak = db }
+        }
+    }
+    if frames > 3 {
+        for t in 3 to frames {
+            for k in 0 to 128 {
+                let i = (t-2)*128+k
+                let mut a = mel[i]
+                let mut b = mel[i-128]
+                if a < peak-80.0 { a = peak-80.0 }
+                if b < peak-80.0 { b = peak-80.0 }
+                tmp[k] = 0.0
+                if a > b { tmp[k] = a-b }
+            }
+            out[t] = middleValue(tmp,128)
+        }
+    }
+}
+
+export function accumulateLags(ac: ptr<f64>, sums: ptr<f64>, frames: i32, size: i32)
+{
+    for t in 0 to frames {
+        let denom = ac[t*size]
+        if denom > 0.0 {
+            for d in 1 to size { sums[d] = sums[d]+ac[t*size+d]/denom }
+        }
+    }
+}
+
+export function tempoScore(sums: ptr<f64>, frames: i32, size: i32, rate: f64) -> f64
+{
+    let mut best: f64 = -1e20
+    let mut bpm: f64 = 0.0
+    for d in 1 to size {
+        let speed = 60.0*rate/(d as f64)
+        if speed < 320.0 {
+            let mut total = sums[d]
+            let penalty = log(speed/120.0)/log(2.0)
+            if total < 0.0 { total = 0.0 }
+            let score = log(1.0+1e6*total/(frames as f64))-0.5*penalty*penalty
+            if score > best {
+                best = score
+                bpm = speed
+            }
+        }
+    }
+    return bpm
+}
+
+export function profile(x: ptr<f64>, y: ptr<f64>, frames: i32, start: i32, end: i32)
+{
+    let mut peak: f64 = 0.0
+    for p in 0 to 12 {
+        let mut sum: f64 = 0.0
+        for t in start to end { sum = sum+x[p*frames+t] }
+        y[p] = sum
+        if sum > peak { peak = sum }
+    }
+    if peak > 0.0 {
+        for p in 0 to 12 { y[p] = y[p]/peak }
+    }
+}

@@ -26,9 +26,25 @@ python src/slurpee/workers/analyze_worker.py input.wav report.json
 SCHLURPEE_FAST=1 python src/slurpee/workers/analyze_worker.py input.wav fast.json
 ```
 
-The compatibility path uses librosa for tuning, CQT and beat tracking. Flow folds CQT magnitudes into normalized chroma, scores modes and aggregates note weights. The optional fast path uses FFT peak interpolation, tuning histograms and onset autocorrelation. It can differ on pitch classes, key, bass, tempo and tuning. Silence yields a zero profile and the tie-breaking key is musically meaningless.
+## Implementation
 
-Flow also runs the inverse comb, log spectrum, SOS filter passes, speaker mask normalization and upper-band extrapolation, fades, SI-SDR, WPE inverse power and complex prediction. Python coordinates the iterations, block overlap and echo thresholding. NumPy and SciPy supply FFTs, filter design, resampling and linear algebra. pyFFTW supplies the cepstrum transforms. nara-wpe supplies framing and delayed history. See [dsp.flow](dsp.flow).
+Classical analysis runs in the main environment. No model installation is needed for the following command.
+
+```sh
+slurpee input.wav --no-midi --no-transcribe --deecho --dereverb
+```
+
+| Source | Processing in Flow |
+|---|---|
+| [Shared kernels](dsp.flow) | Inverse comb, log spectrum, SI-SDR, cascaded biquads, masks, fades, chroma, mode scoring, peak estimation, beat lag and complex prediction |
+| [Restoration](kernels/restoration.flow) | Median absolute deviation echo detection, Butterworth pole design, windows, frame extraction, synthesis normalization, WPE history, weighting and block crossfades |
+| [Speakers](kernels/speakers.flow) | Kaiser polyphase resampling, activity and entry padding, spectral power, correlation guards, gain fitting, stem mixing and permutation scoring |
+| [Music](kernels/music.flow) | Constant-Q wavelets, spectral projection, parabolic pitch interpolation, tuning histogram, mel flux, tempo scoring and section profiles |
+| [Notes](kernels/notes.flow) | Attack measurements, duplicate and re-trigger merging, overtone rejection and duration trimming |
+
+Python coordinates buffers, octave scheduling, speaker labels, file I/O, reporting, model calls and numerical library operations. SciPy FFT and pyFFTW perform transforms. NumPy provides storage, reductions, matrix products and linear solves, including least-squares fallback for singular bins. SoXR converts the analysis input and decimates octaves. The classical workers no longer call librosa, scipy.signal or nara-wpe. The comparison suite uses those packages as references. Neural workers have separate dependencies.
+
+The default analysis uses 36 bins per octave and a second three-octave bass profile. The MIDI cleanup worker uses 12 bins per octave. The optional peak estimator may return different pitch classes, tuning and tempo. For silence the profiles are zero and the tie-breaking key has no musical significance.
 
 ## Measured results
 
@@ -36,25 +52,25 @@ AMD EPYC 9V74 virtual CPU, GCC 14.2 -O3, one numerical library thread. Median wa
 
 | Stage | Original ms | Flow build ms | Ratio | Max abs error |
 |---|---:|---:|---:|---:|
-| Inverse comb | 1.619 | 0.188 | 8.61× | 0 |
-| Cepstrum | 19.096 | 11.133 | 1.72× | 1.6e-16 |
-| High-pass | 8.524 | 5.134 | 1.66× | 0 |
-| SI-SDR | 1.381 | 0.660 | 2.09× | 2e-12 |
-| Crossfade | 2.611 | 0.919 | 2.84× | 0 |
-| Stereo separation masks + STFT | 170.479 | 111.487 | 1.53× | 1.8e-15 |
-| WPE stereo 4s | 179.794 | 140.109 | 1.28× | 1.5e-10 |
-| Music CQT | 141.041 | 136.954 | 1.03× | equal JSON |
-| Music peak estimator | 139.872 | 73.525 | 1.90× | - |
+| Inverse comb | 1.431 | 0.215 | 6.64× | 0 |
+| Cepstrum | 18.146 | 10.701 | 1.70× | 1.6e-16 |
+| High-pass | 8.348 | 4.323 | 1.93× | 2.5e-13 |
+| SI-SDR | 0.978 | 0.530 | 1.84× | 2e-12 |
+| Crossfade | 2.536 | 0.956 | 2.65× | 0 |
+| Stereo separation masks + STFT | 164.612 | 98.523 | 1.67× | 1.8e-15 |
+| WPE stereo 4s | 165.129 | 101.005 | 1.63× | 1.7e-10 |
+| Music CQT | 148.443 | 72.258 | 2.05× | equal JSON |
+| Music peak estimator | 137.640 | 63.781 | 2.16× | - |
 
 Original returned C Ionian (major), 117.5 BPM, A4 438.98 Hz.
 
 Peak estimator returned C Ionian (major), 117.5 BPM, A4 440.0 Hz.
 
 
-[Individual measurements](timings.json) are in milliseconds. The benchmark checks numerical agreement at absolute tolerance 1e-8 and relative tolerance 1e-6, plus identical default JSON on the fixture. The peak estimator uses a different algorithm and has no parity assertion. Small margins can change with machine load. These synthetic results do not establish accuracy on recordings or end-to-end throughput.
+[Raw timings](timings.json) record individual measurements in milliseconds. The harness checks numerical agreement at absolute tolerance 1e-8 and relative tolerance 1e-6. It requires identical JSON on the default music fixture. The optional peak estimator uses a different algorithm and has no equality assertion. The warm run excludes FFT planning. These results apply to the hybrid application on synthetic inputs, including the FFT implementations and Python orchestration.
 
-## What changed after the first port
+## Validation
 
-The fourth-order high-pass runs both biquads in one Flow loop per direction. Speaker reconstruction uses batched real FFTs, Flow overlap-add and a shared Hann normalization vector. WPE builds weighted normal equations in frequency batches to limit temporary allocations. The cepstrum reuses one aligned FFTW workspace per thread and transform length, replacing it on size changes. Returned arrays are independent. The warm benchmark excludes initial FFT planning. Tuning and tempo share one magnitude spectrum. The SI-SDR reduction uses two independent accumulators.
+The 93 tests include mono and stereo WPE comparisons at 16, 44.1 and 48 kHz, float32 and float64 constant-Q reference checks, polyphase conversion including fractional ratios, a 50-second tempo test across batch boundaries, and a worker run with MIDI note weights. The tests use synthetic signals. They do not run pretrained transcription or separation models.
 
-These timings cover the hybrid implementation, including changes to the libraries and Python orchestration. They cannot isolate the contribution of the compiler.
+The build concatenates the Flow modules, type-checks with the pinned bootstrap and compiles the generated C at -O3. Rebuild after changing a Flow source. The binary is local to the checkout.

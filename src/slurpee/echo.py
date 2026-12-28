@@ -45,14 +45,9 @@ def detect_echo(x, sr, min_delay=0.02, max_delay=1.0, threshold=10.0, min_gain=0
     """
     c = real_cepstrum(np.asarray(x, dtype=np.float64))
     lo, hi = int(min_delay * sr), min(int(max_delay * sr), len(x) // 2)
-    region = c[lo:hi]
-    k = int(np.argmax(region))
-    floor = np.median(np.abs(region - np.median(region))) * 1.4826
-    gain = float(2.0 * region[k])
-    at_edge = k < 2 or k > len(region) - 3
-    if at_edge or gain < min_gain or region[k] < threshold * floor:
-        return None
-    return lo + k, gain
+    region = c[max(lo, 0):max(hi, 0)]
+    k = lib.echoPeak(region, np.empty_like(region), len(region), threshold, min_gain)
+    return None if k < 0 else (max(lo, 0)+k, float(2*region[k]))
 
 
 def remove_echo(x, delay, gain):

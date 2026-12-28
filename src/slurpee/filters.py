@@ -1,11 +1,17 @@
 import numpy as np
-from scipy.signal import butter, sosfilt_zi
 from .native import lib
 
 
 def highpass(x, sr, hz, order=4):
-    sos = np.ascontiguousarray(butter(order, hz, "high", fs=sr, output="sos"))
-    zi = np.ascontiguousarray(sosfilt_zi(sos))
+    return zero_phase(x, sr, hz, order, True)
+
+
+def zero_phase(x, sr, hz, order, high):
+    if not 0 < hz < sr/2 or not 1 <= order <= 128:
+        raise ValueError("invalid Butterworth parameters")
+    sos = np.empty(((order+1)//2, 6))
+    zi = np.empty((len(sos), 2))
+    lib.butterDesign(sos, zi, order, hz/sr, int(high))
     edge = 3 * (order + 1)
     x = np.asarray(x, dtype=np.float64)
     if len(x) <= edge or len(x)+2*edge >= 2**31:

@@ -2,7 +2,8 @@
 alone, A and B together, B alone, from their solo stretches), both separators run on it, and the one that
 separates it better is used for the real overlaps."""
 import numpy as np
-from scipy.signal import butter, sosfiltfilt
+from .filters import zero_phase
+from .native import lib, vector
 
 from slurpee.speakers import _regions, activities
 
@@ -34,7 +35,6 @@ def calibration_clip(mono, sr, turns, max_s=6.0, min_s=2.0, pad=0.3):
 
 
 def _sisdr(est, ref):
-    from .native import lib, vector
     x, y = vector(est), vector(ref)
     if x.shape != y.shape:
         raise ValueError("length mismatch")
@@ -43,13 +43,16 @@ def _sisdr(est, ref):
 
 def score(estimates, truths, mix, sr, overlap, band_hz=3800):
     """Best-permutation mean SI-SDR improvement over the mix, below band_hz (SepFormer's band), in the overlap."""
-    lp = butter(8, band_hz, "low", fs=sr, output="sos")
+    def lowpass(x):
+        return zero_phase(x, sr, band_hz, 8, False)
     sl = slice(int(overlap[0] * sr), int(overlap[1] * sr))
-    e = [sosfiltfilt(lp, x[: len(mix)])[sl] for x in estimates]
-    t = [sosfiltfilt(lp, x)[sl] for x in truths]
-    m = sosfiltfilt(lp, mix)[sl]
-    base = np.mean([_sisdr(m, x) for x in t])
-    return max(np.mean([_sisdr(e[0], t[0]), _sisdr(e[1], t[1])]), np.mean([_sisdr(e[1], t[0]), _sisdr(e[0], t[1])])) - base
+    e = [lowpass(x[: len(mix)])[sl] for x in estimates]
+    t = [lowpass(x)[sl] for x in truths]
+    m = lowpass(mix)[sl]
+    signals = [vector(v) for v in (e[0], e[1], t[0], t[1], m)]
+    if any(len(v) != len(m) for v in signals):
+        raise ValueError("calibration lengths differ")
+    return lib.permutationScore(*signals, len(m))
 
 
 def choose(pyannote_db, sepformer_db, margin=MARGIN_DB, floor=FLOOR_DB):
@@ -86,11 +89,16 @@ def assign_excerpt(plan, span, regions, outputs, mono):
         sel[max(s, a) - a : min(e, b) - a] = True
 
     def corr(x, y):
-        return abs(x[sel] @ y[sel]) / (np.linalg.norm(x[sel]) * np.linalg.norm(y[sel]) + 1e-12)
+        u, v = vector(x[sel]), vector(y[sel])
+        return lib.similarity(u, v, len(u), 0)
 
     ref = [plan["est"][k][a:b] for k in who]
     straight = corr(outputs[0], ref[0]) + corr(outputs[1], ref[1])
     swapped = corr(outputs[1], ref[0]) + corr(outputs[0], ref[1])
     o = outputs if straight >= swapped else outputs[::-1]
-    g, *_ = np.linalg.lstsq(np.stack(o, 1), mono[a:b], rcond=None)
+    g = np.empty(2)
+    if any(len(v) != b-a for v in (*o, mono[a:b])):
+        raise ValueError("excerpt lengths differ")
+    if not lib.pairGains(vector(o[0]), vector(o[1]), vector(mono[a:b]), g, b-a):
+        g, *_ = np.linalg.lstsq(np.stack(o, 1), mono[a:b], rcond=None)
     return {who[0]: g[0] * o[0], who[1]: g[1] * o[1]}
