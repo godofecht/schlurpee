@@ -3,13 +3,39 @@
 import numpy as np
 
 
+import threading
+import pyfftw
+from .native import lib, vector
+
+_local = threading.local()
+
+
+def _plans(n):
+    # One workspace per thread. Replace on size changes, never cache audio results.
+    if getattr(_local, "size", None) != n:
+        x = pyfftw.empty_aligned(n, dtype="float64")
+        z = pyfftw.empty_aligned(n//2+1, dtype="complex128")
+        forward = pyfftw.FFTW(x, z, flags=("FFTW_ESTIMATE",))
+        inverse = pyfftw.FFTW(z, x, direction="FFTW_BACKWARD", flags=("FFTW_ESTIMATE",))
+        _local.plans = x, z, np.empty(z.size), forward, inverse
+        _local.size = n
+    return _local.plans
+
+
 def real_cepstrum(x):
-    n = 1 << int(np.ceil(np.log2(len(x))))
-    from .native import lib, vector
-    z = np.fft.rfft(vector(x), n=n)
-    p = np.empty(z.size)
-    lib.logPower(z.view(float), p, p.size)
-    return np.fft.irfft(p, n=n)
+    x = vector(x)
+    if not x.size:
+        raise ValueError("empty signal")
+    n = 1 << (len(x)-1).bit_length()
+    buf, z, power, forward, inverse = _plans(n)
+    buf[:x.size] = x
+    buf[x.size:] = 0
+    forward.execute()
+    lib.logPower(z.view(float), power, power.size)
+    z.real = power
+    z.imag = 0
+    inverse.execute()
+    return buf / n
 
 
 def detect_echo(x, sr, min_delay=0.02, max_delay=1.0, threshold=10.0, min_gain=0.1):
@@ -31,7 +57,6 @@ def detect_echo(x, sr, min_delay=0.02, max_delay=1.0, threshold=10.0, min_gain=0
 
 def remove_echo(x, delay, gain):
     """Invert x = s + gain*s[n-delay] with y[n] = x[n] - gain*y[n-delay], in O(N) blocks."""
-    from .native import lib, vector
     x = vector(x)
     if not 0 < delay < 2**31:
         raise ValueError("invalid delay")

@@ -16,6 +16,9 @@ def highpass(x, sr, hz, order=4):
         v = x[col]
         a = np.concatenate((2*v[0]-v[edge:0:-1], v, 2*v[-1]-v[-2:-edge-2:-1]))
         for reverse in range(2):
-            lib.filterPass(a, sos, zi, len(a), len(sos), reverse)
+            if len(sos) == 2:
+                lib.pairedPass(a, sos, zi, len(a), reverse)
+            else:
+                lib.filterPass(a, sos, zi, len(a), len(sos), reverse)
         out[col] = a[edge:-edge]
     return out

@@ -17,9 +17,16 @@ def wpe(y, taps, delay, iterations, statistics_mode="full"):
     power = np.empty((y.shape[0], y.shape[2]))
     for _ in range(iterations):
         lib.inversePower(x.view(float), power, *x.shape)
-        weighted = history * power[:, None, :]
-        r = weighted @ history.conj().swapaxes(-1, -2)
-        p = weighted @ y.conj().swapaxes(-1, -2)
+        # Bound temporary weighted/conjugate spectra by processing adjacent bins.
+        width = max(1, 2**18 // (history.shape[1]*history.shape[2]))
+        r = np.empty((len(y), history.shape[1], history.shape[1]), complex)
+        p = np.empty((len(y), history.shape[1], y.shape[1]), complex)
+        for start in range(0, len(y), width):
+            sl = slice(start, start+width)
+            h = history[sl]
+            weighted = h * power[sl, None, :]
+            np.matmul(weighted, h.conj().swapaxes(-1,-2), out=r[sl])
+            np.matmul(weighted, y[sl].conj().swapaxes(-1,-2), out=p[sl])
         try:
             g = np.linalg.solve(r, p)
         except np.linalg.LinAlgError:

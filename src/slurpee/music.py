@@ -57,3 +57,15 @@ def note_profile(notes):
     pc, bass = np.zeros((2, 12))
     lib.noteProfile(data, pc, bass, len(notes))
     return pc, bass
+
+
+def tuning_tempo(y, sr):
+    """Share the 2048-point Hann analysis used by piptrack and mel onset strength."""
+    import librosa
+    magnitude = np.abs(librosa.stft(y, n_fft=2048, hop_length=512))
+    tuning = float(librosa.estimate_tuning(S=magnitude, sr=sr))
+    np.square(magnitude, out=magnitude)
+    mel = librosa.feature.melspectrogram(S=magnitude, sr=sr)
+    envelope = librosa.onset.onset_strength(S=librosa.power_to_db(mel), sr=sr, aggregate=np.median)
+    tempo = librosa.beat.beat_track(onset_envelope=envelope, sr=sr)[0]
+    return tuning, float(np.atleast_1d(tempo)[0])

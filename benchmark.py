@@ -25,7 +25,9 @@ sys.path[0] = str(root/"src")
 from slurpee import echo, filters, speakers, calibrate, dereverb
 
 
-def compare(label, old, new, reps=7, check=True):
+samples = {}
+
+def compare(label, old, new, reps=21, check=True):
     a, b = old(), new()
     diff = "-"
     if check:
@@ -41,6 +43,7 @@ def compare(label, old, new, reps=7, check=True):
             start = time.perf_counter_ns()
             (old,new)[j]()
             times[j].append((time.perf_counter_ns()-start)/1e6)
+    samples[label] = {"upstream_ms": times[0], "schlurpee_ms": times[1]}
     u,v = map(statistics.median,times)
     print(f"| {label} | {u:.3f} | {v:.3f} | {u/v:.2f}× | {diff} |", flush=True)
     return a,b
@@ -60,7 +63,7 @@ mask = (x>0).astype(float)
 compare("Crossfade",lambda: ospeak._ramp(mask,sr,.02),lambda: speakers._ramp(mask,sr,.02))
 compare("Stereo separation masks + STFT",lambda: ospeak._masked(mix,[x,y],sr,8000),
         lambda: speakers._masked(mix,[x,y],sr,8000))
-compare("WPE stereo 4s",lambda: od.dereverb(mix[:64000],sr),lambda: dereverb.dereverb(mix[:64000],sr),3)
+compare("WPE stereo 4s",lambda: od.dereverb(mix[:64000],sr),lambda: dereverb.dereverb(mix[:64000],sr),9)
 
 with tempfile.TemporaryDirectory() as folder:
     wav, out = Path(folder)/'fixture.wav', Path(folder)/'report.json'
@@ -76,7 +79,10 @@ with tempfile.TemporaryDirectory() as folder:
             runpy.run_path(str(path))
         return json.loads(out.read_text())
 
-    compare("Music CQT",lambda: worker(orig),lambda: worker(root),5)
-    a,b = compare("Music peak estimator",lambda: worker(orig),lambda: worker(root,True),5,False)
+    compare("Music CQT",lambda: worker(orig),lambda: worker(root),15)
+    a,b = compare("Music peak estimator",lambda: worker(orig),lambda: worker(root,True),15,False)
     for name,r in zip(("Original","Peak estimator"),(a,b)):
         print(f"\n{name} returned {r['key']['tonic']} {r['key']['mode']}, {r['tempo_bpm']} BPM, A4 {r['a4_hz']} Hz.")
+
+if os.environ.get("BENCH_JSON"):
+    Path(os.environ["BENCH_JSON"]).write_text(json.dumps(samples, indent=2)+"\n")

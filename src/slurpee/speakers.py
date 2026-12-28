@@ -3,7 +3,8 @@ audio filtered by soft time-frequency masks taken from the separated tracks."""
 from math import gcd
 
 import numpy as np
-from scipy.signal import istft, resample_poly, stft
+from scipy.signal import resample_poly, windows
+from scipy.fft import rfft, irfft
 
 from slurpee.filters import highpass
 
@@ -64,22 +65,45 @@ def _masked(original, estimates, sr, sep_sr):
     """Split `original` (n, ch) among `estimates` (list of (n,) at sr) with masks |S_k|^2 / sum |S_j|^2.
     Above the separator's band the mask is each frame's energy ratio in its top band (0.5-0.95 x Nyquist)."""
     nper = 2 ** int(round(np.log2(0.064 * sr)))
-    kw = {"fs": sr, "nperseg": nper, "noverlap": nper - nper // 4}
-    for k, e in enumerate(estimates):
-        z = stft(e, **kw)[2]
-        if k == 0:
-            power = np.empty((len(estimates), *z.shape))
-        np.abs(z, out=power[k])
-        np.square(power[k], out=power[k])
-    f = np.fft.rfftfreq(nper, 1 / sr)
     from .native import lib
-    if power.size >= 2**31:
+    n, channels = original.shape
+    hop = nper // 4
+    pad = nper // 2
+    window = windows.hann(nper, sym=False)
+    scale = window.sum()
+    frames = 1 + (n+hop-1)//hop
+    bins = pad+1
+    if frames*nper >= 2**31 or len(estimates)*frames*bins >= 2**31:
         raise ValueError("mask too large")
+
+    def spectrum(x):
+        if x.shape != (n,):
+            raise ValueError("expected aligned mono estimate")
+        padded = np.pad(x, (pad, pad+(-n)%hop))
+        return rfft(np.lib.stride_tricks.sliding_window_view(padded, nper)[::hop]*window)
+
+    power = np.empty((len(estimates), bins, frames))
+    for k, e in enumerate(estimates):
+        z = spectrum(e)
+        power[k] = ((z.real*z.real + z.imag*z.imag)/(scale*scale)).T
+    f = np.fft.rfftfreq(nper, 1/sr)
     lo, hi = np.searchsorted(f, [0.25*sep_sr, 0.475*sep_sr])
     lib.masks(power, *power.shape, lo, hi)
-    spec = [stft(original[:, c], **kw)[2] for c in range(original.shape[1])]
-    n = len(original)
-    return [np.stack([istft(p * x, **kw)[1][:n] for x in spec], 1) for p in power]
+    length = (frames-1)*hop+nper
+    norm = np.zeros(length)
+    for j in range(4):
+        start = j*hop
+        stop = start+frames*hop
+        norm[start:stop].reshape(frames, hop)[:] += window[start:start+hop]**2
+    out = [np.empty_like(original, dtype=float) for _ in estimates]
+    for c in range(channels):
+        z = spectrum(original[:, c])
+        for dst, mask in zip(out, power):
+            audio = irfft(z*mask.T, overwrite_x=True)
+            acc = np.zeros(length)
+            lib.overlapAdd(audio, window, acc, frames, nper, hop)
+            dst[:, c] = acc[pad:pad+n]/norm[pad:pad+n]
+    return out
 
 
 def _guard_entries(active, base, est, sr, block=0.1, max_corr=0.95):

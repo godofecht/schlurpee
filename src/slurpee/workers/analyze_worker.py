@@ -6,12 +6,11 @@ import librosa
 import os
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from slurpee.music import classify, cqt, fast
+from slurpee.music import classify, cqt, fast, note_profile, tuning_tempo
 import numpy as np
 
 NAMES = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
 MODES = ["Ionian (major)", "Dorian", "Phrygian", "Lydian", "Mixolydian", "Aeolian (minor)", "Locrian"]
-from slurpee.music import note_profile
 
 
 def mode_guess(pc, bass):
@@ -26,10 +25,9 @@ hop = 2048
 if os.getenv("SCHLURPEE_FAST") == "1":
     tuning, chroma, low, tempo = fast(y, sr, hop)
 else:
-    tuning = float(librosa.estimate_tuning(y=y, sr=sr))
+    tuning, tempo = tuning_tempo(y, sr)
     chroma = cqt(y, sr, hop, tuning, 7)
     low = cqt(y, sr, hop, tuning, 3)
-    tempo = float(np.atleast_1d(librosa.beat.beat_track(y=y, sr=sr)[0])[0])
 pc, bass = chroma.mean(1), low.mean(1)
 pc_n, bass_n = pc / max(pc.max(), 1e-20), bass / max(bass.max(), 1e-20)
 
