@@ -1,0 +1,145 @@
+# Kaiser-windowed polyphase sinc, beta 5, ten zero crossings per side.
+export function changeRate(x: ptr<f64>, y: ptr<f64>, fir: ptr<f64>, n: i32, m: i32, up: i32, down: i32, rate: i32)
+{
+    let half = 10*rate
+    let mut norm: f64 = 0.0
+    for i in 0 to 2*half+1 {
+        let r = ((i-half) as f64)/(half as f64)
+        let a = 6.25*(1.0-r*r)
+        let mut term: f64 = 1.0
+        let mut w: f64 = 1.0
+        for j in 1 to 21 {
+            term = term*a/((j*j) as f64)
+            w = w+term
+        }
+        let phase = 31.41592653589793*r
+        if i != half { w = w*sin(phase)/phase }
+        fir[i] = w
+        norm = norm+w
+    }
+    let mut pos = half/up
+    let mut phase = half%up
+    for j in 0 to m {
+        let mut k = phase
+        let mut i = pos
+        let mut total: f64 = 0.0
+        while k <= 2*half && i >= 0 {
+            if i < n { total = total+fir[k]*x[i] }
+            k = k+up
+            i = i-1
+        }
+        y[j] = total*(up as f64)/norm
+        phase = phase+down
+        pos = pos+phase/up
+        phase = phase%up
+    }
+}
+
+export function fitStem(x: ptr<f64>, y: ptr<f64>, fit: ptr<f64>, n: i32)
+{
+    let mut xx: f64 = 0.0
+    let mut xy: f64 = 0.0
+    for i in 0 to n {
+        if fit[i] > 0.0 {
+            xx = xx+x[i]*x[i]
+            xy = xy+x[i]*y[i]
+        }
+    }
+    if xx < 1e-12 { xx = 1e-12 }
+    let gain = fabs(xy)/xx
+    for i in 0 to n { x[i] = x[i]*gain }
+}
+
+export function similarity(x: ptr<f64>, y: ptr<f64>, n: i32, guard: i32) -> f64
+{
+    let mut xx: f64 = 0.0
+    let mut yy: f64 = 0.0
+    let mut xy: f64 = 0.0
+    for i in 0 to n {
+        xx = xx+x[i]*x[i]
+        yy = yy+y[i]*y[i]
+        xy = xy+x[i]*y[i]
+    }
+    if guard == 1 {
+        if xx < 0.001*yy { return 2.0 }
+        if xx == 0.0 || yy == 0.0 { return 0.0 }
+        return fabs(xy)/(sqrt(xx)*sqrt(yy))
+    }
+    return fabs(xy)/(sqrt(xx)*sqrt(yy)+1e-12)
+}
+
+export function mixStem(x: ptr<f64>, y: ptr<f64>, a: ptr<f64>, b: ptr<f64>, out: ptr<f64>, n: i32, channels: i32)
+{
+    for t in 0 to n {
+        for c in 0 to channels {
+            let i = t*channels+c
+            out[i] = x[i]*a[t]+y[i]*b[t]
+        }
+    }
+}
+
+export function powerBins(z: ptr<f64>, p: ptr<f64>, frames: i32, bins: i32, scale: f64)
+{
+    for t in 0 to frames {
+        for k in 0 to bins {
+            let j = 2*(t*bins+k)
+            p[k*frames+t] = (z[j]*z[j]+z[j+1]*z[j+1])*scale
+        }
+    }
+}
+
+export function activityGrid(turns: ptr<f64>, base: ptr<f64>, active: ptr<f64>, count: ptr<f64>, n: i32, events: i32)
+{
+    for i in 0 to events {
+        let offset = (turns[4*i] as i32)*n
+        let start = turns[4*i+1] as i32
+        let end = turns[4*i+2] as i32
+        if start < end {
+            for j in start to end {
+                if base[offset+j] == 0.0 { count[j] = count[j]+1.0 }
+                base[offset+j] = 1.0
+                active[offset+j] = 1.0
+            }
+        }
+    }
+    for i in 0 to events {
+        let offset = (turns[4*i] as i32)*n
+        let start = turns[4*i+3] as i32
+        let end = turns[4*i+1] as i32
+        if start < end {
+            for j in start to end {
+                if count[j] > base[offset+j] { active[offset+j] = 1.0 }
+            }
+        }
+    }
+}
+
+export function permutationScore(a: ptr<f64>, b: ptr<f64>, x: ptr<f64>, y: ptr<f64>, mix: ptr<f64>, n: i32) -> f64
+{
+    let orig = siSdr(mix,x,n)+siSdr(mix,y,n)
+    let direct = siSdr(a,x,n)+siSdr(b,y,n)
+    let swapped = siSdr(b,x,n)+siSdr(a,y,n)
+    if swapped > direct { return 0.5*(swapped-orig) }
+    return 0.5*(direct-orig)
+}
+
+export function pairGains(a: ptr<f64>, b: ptr<f64>, mix: ptr<f64>, gains: ptr<f64>, n: i32) -> i32
+{
+    let mut aa: f64 = 0.0
+    let mut bb: f64 = 0.0
+    let mut ab: f64 = 0.0
+    let mut ax: f64 = 0.0
+    let mut bx: f64 = 0.0
+    for i in 0 to n {
+        aa = aa+a[i]*a[i]
+        bb = bb+b[i]*b[i]
+        ab = ab+a[i]*b[i]
+        ax = ax+a[i]*mix[i]
+        bx = bx+b[i]*mix[i]
+    }
+    let det = aa*bb-ab*ab
+    if det <= 1e-8*aa*bb { return 0 }
+    gains[0] = (bb*ax-ab*bx)/det
+    gains[1] = (aa*bx-ab*ax)/det
+    return 1
+}

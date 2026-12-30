@@ -3,7 +3,8 @@ audio filtered by soft time-frequency masks taken from the separated tracks."""
 from math import gcd
 
 import numpy as np
-from scipy.signal import istft, resample_poly, stft
+from .native import lib, vector, window as make_window, frames as frame_signal
+from scipy.fft import rfft, irfft
 
 from slurpee.filters import highpass
 
@@ -12,29 +13,19 @@ def drop_short_turns(turns, min_dur):
     return [t for t in turns if t["end"] - t["start"] >= min_dur]
 
 
-def _activity(turns, name, n, sr, pad):
-    mask = np.zeros(n)
-    for t in turns:
-        if t["speaker"] == name:
-            mask[max(0, int((t["start"] - pad) * sr)) : int((t["end"] + pad) * sr)] = 1.0
-    return mask
-
-
 def activities(turns, names, n, sr, pad, entry_pad=0.0):
-    """0/1 activity per speaker. With entry_pad, a turn's start also reaches back up to entry_pad seconds,
-    but only over samples where another speaker is active: diarization tends to mark a speaker who enters
-    over someone else late, and there the extension turns the missed stretch into a (masked) overlap."""
-    base = {k: _activity(turns, k, n, sr, pad) for k in names}
-    act = {k: v.copy() for k, v in base.items()}
-    if entry_pad > pad:
-        for t in turns:
-            k = t["speaker"]
-            if k not in act:
-                continue
-            a, b = max(0, int((t["start"] - entry_pad) * sr)), max(0, int((t["start"] - pad) * sr))
-            others = sum(v[a:b] for j, v in base.items() if j != k)
-            act[k][a:b] = np.maximum(act[k][a:b], others > 0)
-    return act
+    """Expand entry padding only where another speaker is present."""
+    if n < 0 or n*len(names) >= 2**30 or len(turns) >= 2**28:
+        raise ValueError("invalid activity grid")
+    indexes = {name: i for i, name in enumerate(names)}
+    def sample(t):
+        return min(n, max(0, int(t*sr)))
+    events = np.array([(indexes[t["speaker"]], sample(t["start"]-pad),
+                        sample(t["end"]+pad), sample(t["start"]-entry_pad))
+                       for t in turns if t["speaker"] in indexes], dtype=float)
+    active = np.zeros((len(names), n))
+    lib.activityGrid(events, np.zeros_like(active), active, np.zeros(n), n, len(events))
+    return dict(zip(names, active))
 
 
 def _ramp(mask, sr, fade):
@@ -50,9 +41,21 @@ def _ramp(mask, sr, fade):
 
 
 def _to_rate(x, sr_in, sr_out, n):
+    x = vector(x)
+    if min(sr_in, sr_out) <= 0 or not 0 <= n < 2**30:
+        raise ValueError("invalid sample rate or target length")
     g = gcd(sr_in, sr_out)
-    y = resample_poly(x, sr_out // g, sr_in // g)
-    return np.pad(y, (0, max(0, n - len(y))))[:n]
+    up, down = sr_out//g, sr_in//g
+    rate = max(up, down)
+    if rate > 1000000:
+        raise ValueError("resampling ratio too large")
+    out = np.zeros(n)
+    m = min(n, (len(x)*up+down-1)//down)
+    if rate == 1:
+        out[:m] = x[:m]
+    else:
+        lib.changeRate(x, out, np.empty(20*rate+1), len(x), m, up, down, rate)
+    return out
 
 
 def _regions(mask):
@@ -64,22 +67,44 @@ def _masked(original, estimates, sr, sep_sr):
     """Split `original` (n, ch) among `estimates` (list of (n,) at sr) with masks |S_k|^2 / sum |S_j|^2.
     Above the separator's band the mask is each frame's energy ratio in its top band (0.5-0.95 x Nyquist)."""
     nper = 2 ** int(round(np.log2(0.064 * sr)))
-    kw = {"fs": sr, "nperseg": nper, "noverlap": nper - nper // 4}
-    for k, e in enumerate(estimates):
-        z = stft(e, **kw)[2]
-        if k == 0:
-            power = np.empty((len(estimates), *z.shape))
-        np.abs(z, out=power[k])
-        np.square(power[k], out=power[k])
-    f = np.fft.rfftfreq(nper, 1 / sr)
     from .native import lib
-    if power.size >= 2**31:
+    n, channels = original.shape
+    hop = nper // 4
+    pad = nper // 2
+    window = make_window(nper)
+    scale = window.sum()
+    frames = 1 + (n+hop-1)//hop
+    bins = pad+1
+    if frames*nper >= 2**31 or len(estimates)*frames*bins >= 2**31:
         raise ValueError("mask too large")
+
+    def spectrum(x):
+        if x.shape != (n,):
+            raise ValueError("expected aligned mono estimate")
+        return rfft(frame_signal(x, window, hop, pad, frames))
+
+    power = np.empty((len(estimates), bins, frames))
+    for k, e in enumerate(estimates):
+        z = spectrum(e)
+        lib.powerBins(z.view(float), power[k], frames, bins, 1/(scale*scale))
+    f = np.fft.rfftfreq(nper, 1/sr)
     lo, hi = np.searchsorted(f, [0.25*sep_sr, 0.475*sep_sr])
     lib.masks(power, *power.shape, lo, hi)
-    spec = [stft(original[:, c], **kw)[2] for c in range(original.shape[1])]
-    n = len(original)
-    return [np.stack([istft(p * x, **kw)[1][:n] for x in spec], 1) for p in power]
+    length = (frames-1)*hop+nper
+    norm = np.zeros(length)
+    for j in range(4):
+        start = j*hop
+        stop = start+frames*hop
+        norm[start:stop].reshape(frames, hop)[:] += window[start:start+hop]**2
+    out = [np.empty_like(original, dtype=float) for _ in estimates]
+    for c in range(channels):
+        z = spectrum(original[:, c])
+        for dst, mask in zip(out, power):
+            audio = irfft(z*mask.T, overwrite_x=True)
+            acc = np.zeros(length)
+            lib.overlapAdd(audio, window, acc, frames, nper, hop)
+            dst[:, c] = acc[pad:pad+n]/norm[pad:pad+n]
+    return out
 
 
 def _guard_entries(active, base, est, sr, block=0.1, max_corr=0.95):
@@ -95,8 +120,9 @@ def _guard_entries(active, base, est, sr, block=0.1, max_corr=0.95):
                 if j == k or not base[j][i : i + w].any():
                     continue
                 x, y = est[k][i : i + w], est[j][i : i + w]
-                silent = x @ x < 1e-3 * (y @ y)
-                if silent or abs(x @ y) > max_corr * np.linalg.norm(x) * np.linalg.norm(y):
+                if len(x) != len(y):
+                    raise ValueError("unaligned estimates")
+                if lib.similarity(vector(x), vector(y), len(x), 1) > max_corr:
                     active[k][i : i + w][ext[i : i + w]] = 0
                     break
     return active
@@ -115,7 +141,8 @@ def plan_stems(original, sr, separated, sep_sr, turns, pad=0.1, entry_pad=1.0):
         s = highpass(_to_rate(sep, sep_sr, sr, n), sr, 60)
         solo = (base[k] > 0) & (count == 1)
         fit = solo if solo.any() else base[k] > 0
-        est[k] = s * abs(mono[fit] @ s[fit]) / max(s[fit] @ s[fit], 1e-12)
+        lib.fitStem(s, vector(mono), vector(fit), n)
+        est[k] = s
     active = _guard_entries(activities(turns, names, n, sr, pad, entry_pad), base, est, sr)
     count = sum(active.values())
     return {"names": names, "active": active, "count": count, "est": est, "sep_sr": sep_sr,
@@ -135,8 +162,17 @@ def build_stems(original, sr, plan, fade=0.02, margin=0.25, overlap_est=None):
         who = [k for k in names if active[k][s0:e0].any() and k in est]
         for k, y in zip(who, _masked(original[a:b], [est[k][a:b] for k in who], sr, sep_sr)):
             overlap_audio[k][a:b] = y
-    return {k: original * _ramp(active[k] * (count == 1), sr, fade)[:, None]
-            + overlap_audio[k] * _ramp(active[k] * (count > 1), sr, fade)[:, None] for k in names}
+    result = {}
+    src = np.ascontiguousarray(original, dtype=float)
+    if src.size >= 2**30:
+        raise ValueError("stem too large")
+    for k in names:
+        a = _ramp(active[k]*(count == 1), sr, fade)
+        b = _ramp(active[k]*(count > 1), sr, fade)
+        dst = np.empty_like(src)
+        lib.mixStem(src, np.ascontiguousarray(overlap_audio[k], dtype=float), a, b, dst, *src.shape)
+        result[k] = dst
+    return result
 
 
 def hybrid_stems(original, sr, separated, sep_sr, turns, pad=0.1, fade=0.02, margin=0.25, entry_pad=1.0):

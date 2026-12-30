@@ -7,10 +7,11 @@ license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
     "numpy",
+    "pyfftw>=0.15",
     "scipy",
     "soundfile",
     "yt-dlp[default,deno]",
-    "nara-wpe",
+    "soxr",
     "imageio-ffmpeg",
 ]
 
@@ -18,7 +19,7 @@ dependencies = [
 slurpee = "slurpee.cli:main"
 
 [dependency-groups]
-dev = ["pytest"]
+dev = ["pytest", "nara-wpe", "librosa"]
 
 [build-system]
 requires = ["hatchling"]

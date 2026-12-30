@@ -83,8 +83,8 @@ def ensure_env(name):
 
 def run_worker(env, worker, *args, capture=False):
     """Run workers/<worker>.py inside backend env `env` in isolated mode. capture=True returns stdout lines."""
-    py = ensure_env(env)
-    cmd = [str(py), "-I", str(WORKERS / f"{worker}.py"), *map(str, args)]
+    py = sys.executable if worker == "analyze_worker" else ensure_env(env)
+    cmd = [str(py), *([] if worker == "analyze_worker" else ["-I"]), str(WORKERS / f"{worker}.py"), *map(str, args)]
     done = subprocess.run(cmd, stdout=subprocess.PIPE if capture else None, text=True)
     if done.returncode:
         sys.exit(f"slurpee: {worker} stopped (exit {done.returncode}), see the messages above")

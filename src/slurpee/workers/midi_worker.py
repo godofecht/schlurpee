@@ -4,7 +4,8 @@ import io
 import sys
 from pathlib import Path
 
-import librosa
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from slurpee.music import constant_q, load_audio
 import numpy as np
 import pretty_midi
 from basic_pitch.inference import predict
@@ -26,8 +27,8 @@ with open(out_dir / "notes.csv", "w") as f:
 
 notes = [Note(n.start, n.end, n.pitch, n.velocity) for i in pm.instruments for n in i.notes
          if n.velocity >= min_vel and n.end - n.start >= min_dur]
-y, _ = librosa.load(src, sr=SR, mono=True)
-db = 20 * np.log10(np.abs(librosa.cqt(y, sr=SR, hop_length=HOP, fmin=librosa.midi_to_hz(LO), n_bins=N_PITCHES)) + 1e-6)
+y = load_audio(src, SR)
+db = 20 * np.log10(constant_q(y, SR, HOP, 0.0, 7, bands=12) + 1e-6)
 kept, dropped = clean_notes(notes, db, SR / HOP, LO)
 
 clean = pretty_midi.PrettyMIDI()

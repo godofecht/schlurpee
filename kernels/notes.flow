@@ -1,0 +1,85 @@
+function gridIndex(t: f64, rate: f64, frames: i32) -> i32
+{
+    let pos = nearbyint(t*rate)
+    if pos < 0.0 { return 0 }
+    if pos >= (frames as f64) { return frames-1 }
+    return pos as i32
+}
+
+export function attackGain(db: ptr<f64>, row: i32, frames: i32, rate: f64, t: f64) -> f64
+{
+    let offset = row*frames
+    let start = offset+gridIndex(t-0.08,rate,frames)
+    let mut end = offset+gridIndex(t-0.01,rate,frames)
+    if end <= start { end = start+1 }
+    let mut sum: f64 = 0.0
+    for i in start to end { sum = sum+db[i] }
+    let a = offset+gridIndex(t+0.02,rate,frames)
+    let mut b = offset+gridIndex(t+0.10,rate,frames)
+    if b <= a { b = a+1 }
+    let mut peak = db[a]
+    for i in a to b {
+        if db[i] > peak { peak = db[i] }
+    }
+    return peak-sum/((end-start) as f64)
+}
+
+# Each row is start, end, pitch, velocity. Reasons and references drive the CSV report.
+export function cleanNotes(x: ptr<f64>, db: ptr<f64>, reason: ptr<f64>, ref: ptr<f64>, ends: ptr<f64>, n: i32, rows: i32, frames: i32, lo: i32, rate: f64, attack: f64, gap: f64, same: f64)
+{
+    for i in 0 to n {
+        let k = 4*i
+        ends[i] = x[k+1]
+        if reason[i] == 0.0 {
+            let mut j = i+1
+            while j < n && x[4*j]-x[k] <= same {
+                if reason[j] == 0.0 && x[4*j+2] == x[k+2] {
+                    reason[j] = 1.0
+                    if x[4*j+1] > ends[i] { ends[i] = x[4*j+1] }
+                }
+                j = j+1
+            }
+        }
+    }
+    for i in 0 to n {
+        let k = 4*i
+        let row = (x[k+2] as i32)-lo
+        if reason[i] == 0.0 && row >= 0 && row < rows {
+            if attackGain(db,row,frames,rate,x[k]) < attack {
+                reason[i] = 2.0
+                let mut j = i-1
+                while j >= 0 && reason[i] == 2.0 {
+                    if reason[j] == 0.0 && x[4*j+2] == x[k+2] && x[4*j] < x[k]-0.03 && ends[j] > x[k]-gap {
+                        reason[i] = 3.0
+                        ref[i] = j as f64
+                        if x[k+1] > ends[j] { ends[j] = x[k+1] }
+                    }
+                    j = j-1
+                }
+            }
+        }
+    }
+    let mut first = 0
+    for i in 0 to n {
+        let k = 4*i
+        while first < i && x[k]-x[4*first] > same { first = first+1 }
+        let mut j = first
+        while j < n && reason[i] == 0.0 && x[4*j]-x[k] <= same {
+            let interval = x[k+2]-x[4*j+2]
+            if interval == 12.0 || interval == 19.0 || interval == 24.0 || interval == 28.0 {
+                if reason[j] == 0.0 && x[4*j+3] > x[k+3] && ends[j]-x[4*j] > ends[i]-x[k] {
+                    ref[i] = j as f64
+                    reason[i] = 4.0
+                }
+            }
+            j = j+1
+        }
+    }
+    for i in 0 to n {
+        let mut j = i+1
+        while j < n && x[4*j] < ends[i] {
+            if reason[j] == 0.0 && x[4*j+2] == x[4*i+2] { ends[i] = x[4*j] }
+            j = j+1
+        }
+    }
+}

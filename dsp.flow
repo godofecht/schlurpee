@@ -1,4 +1,9 @@
 extern "C" {
+    function cos(x: f64) -> f64
+    function sin(x: f64) -> f64
+    function tan(x: f64) -> f64
+    function exp(x: f64) -> f64
+    function nearbyint(x: f64) -> f64
     function log10(x: f64) -> f64
     function log(x: f64) -> f64
     function sqrt(x: f64) -> f64
@@ -28,7 +33,19 @@ export function siSdr(x: ptr<f64>, y: ptr<f64>, n: i32) -> f64
 {
     let mut xy: f64 = 0.0
     let mut yy: f64 = 0.0
-    for i in 0 to n {
+    let mut xyAlt: f64 = 0.0
+    let mut yyAlt: f64 = 0.0
+    for pair in 0 to n/2 {
+        let i = pair*2
+        xy = xy + x[i]*y[i]
+        yy = yy + y[i]*y[i]
+        xyAlt = xyAlt + x[i+1]*y[i+1]
+        yyAlt = yyAlt + y[i+1]*y[i+1]
+    }
+    xy = xy+xyAlt
+    yy = yy+yyAlt
+    if n%2 == 1 {
+        let i = n-1
         xy = xy + x[i]*y[i]
         yy = yy + y[i]*y[i]
     }
@@ -36,7 +53,23 @@ export function siSdr(x: ptr<f64>, y: ptr<f64>, n: i32) -> f64
     let gain = xy/yy
     let mut energy: f64 = 0.0
     let mut noise: f64 = 0.0
-    for i in 0 to n {
+    let mut energyAlt: f64 = 0.0
+    let mut noiseAlt: f64 = 0.0
+    for pair in 0 to n/2 {
+        let i = pair*2
+        let a = gain*y[i]
+        let b = x[i]-a
+        energy = energy + a*a
+        noise = noise + b*b
+        let u = gain*y[i+1]
+        let v = x[i+1]-u
+        energyAlt = energyAlt + u*u
+        noiseAlt = noiseAlt + v*v
+    }
+    energy = energy+energyAlt
+    noise = noise+noiseAlt
+    if n%2 == 1 {
+        let i = n-1
         let a = gain*y[i]
         let b = x[i]-a
         energy = energy + a*a
@@ -261,6 +294,39 @@ export function noteProfile(notes: ptr<f64>, pc: ptr<f64>, bass: ptr<f64>, count
             let p = (notes[j] as i32)%12
             pc[p] = pc[p]+notes[j+1]*notes[j+2]
             if notes[j] < 60.0 { bass[p] = bass[p]+notes[j+1] }
+        }
+    }
+}
+
+# Evaluate two cascaded biquads in one traversal.
+export function pairedPass(x: ptr<f64>, s: ptr<f64>, z: ptr<f64>, n: i32, reverse: i32)
+{
+    let mut first = x[0]
+    if reverse == 1 { first = x[n-1] }
+    let mut a = z[0]*first
+    let mut b = z[1]*first
+    let mut c = z[2]*first
+    let mut d = z[3]*first
+    for j in 0 to n {
+        let mut i = j
+        if reverse == 1 { i = n-1-j }
+        let v = x[i]
+        let y = s[0]*v+a
+        a = s[1]*v-s[4]*y+b
+        b = s[2]*v-s[5]*y
+        let w = s[6]*y+c
+        c = s[7]*y-s[10]*w+d
+        d = s[8]*y-s[11]*w
+        x[i] = w
+    }
+}
+
+export function overlapAdd(x: ptr<f64>, window: ptr<f64>, out: ptr<f64>, frames: i32, size: i32, hop: i32)
+{
+    for t in 0 to frames {
+        for k in 0 to size {
+            let i = t*hop+k
+            out[i] = out[i]+window[k]*x[t*size+k]
         }
     }
 }

@@ -1,0 +1,171 @@
+function selectRank(v: ptr<f64>, n: i32, rank: i32) -> f64
+{
+    let mut left = 0
+    let mut right = n-1
+    while left < right {
+        let pivot = v[left+(right-left)/2]
+        let mut i = left
+        let mut j = right
+        while i <= j {
+            while v[i] < pivot { i = i+1 }
+            while v[j] > pivot { j = j-1 }
+            if i <= j {
+                let tmp = v[i]
+                v[i] = v[j]
+                v[j] = tmp
+                i = i+1
+                j = j-1
+            }
+        }
+        if rank <= j {
+            right = j
+        } else {
+            if rank < i { return v[rank] }
+            left = i
+        }
+    }
+    return v[rank]
+}
+
+function middleValue(v: ptr<f64>, n: i32) -> f64
+{
+    let mid = selectRank(v,n,n/2)
+    if n%2 == 1 { return mid }
+    return 0.5*(mid+selectRank(v,n,n/2-1))
+}
+
+export function echoPeak(x: ptr<f64>, work: ptr<f64>, n: i32, threshold: f64, minimum: f64) -> i32
+{
+    if n < 5 { return -1 }
+    let mut k = 0
+    for i in 0 to n {
+        work[i] = x[i]
+        if x[i] > x[k] { k = i }
+    }
+    if k < 2 || k > n-3 || 2.0*x[k] < minimum { return -1 }
+    let mid = middleValue(work,n)
+    for i in 0 to n { work[i] = fabs(x[i]-mid) }
+    if x[k] < threshold*1.4826*middleValue(work,n) { return -1 }
+    return k
+}
+
+# Bilinear transform of Butterworth poles, low-Q sections first.
+export function butterDesign(s: ptr<f64>, z: ptr<f64>, order: i32, cutoff: f64, high: i32)
+{
+    let pi: f64 = 3.141592653589793
+    let k = tan(pi*cutoff)
+    let mut level: f64 = 1.0
+    for j in 0 to (order+1)/2 {
+        let i = 6*j
+        let theta = pi*((j as f64)+0.5-0.5*((order%2) as f64))/(order as f64)
+        let a = 2.0*k*cos(theta)
+        let d = 1.0+k*k+a
+        let mut gain = k*k/d
+        if high == 1 { gain = 1.0/d }
+        s[i] = gain
+        s[i+1] = 2.0*gain
+        s[i+2] = gain
+        s[i+3] = 1.0
+        s[i+4] = 2.0*(k*k-1.0)/d
+        s[i+5] = (1.0+k*k-a)/d
+        if j == 0 && order%2 == 1 {
+            gain = k/(1.0+k)
+            if high == 1 { gain = 1.0/(1.0+k) }
+            s[i] = gain
+            s[i+1] = gain
+            s[i+2] = 0.0
+            s[i+4] = (k-1.0)/(k+1.0)
+            s[i+5] = 0.0
+        }
+        if high == 1 { s[i+1] = -s[i+1] }
+        let mut nextLevel = level
+        if high == 1 { nextLevel = 0.0 }
+        z[2*j] = nextLevel-s[i]*level
+        z[2*j+1] = s[i+2]*level-s[i+5]*nextLevel
+        level = nextLevel
+    }
+}
+
+export function makeWindow(w: ptr<f64>, n: i32, blackman: i32)
+{
+    for i in 0 to n {
+        let angle = 6.283185307179586*(i as f64)/(n as f64)
+        w[i] = 0.5-0.5*cos(angle)
+        if blackman == 1 { w[i] = 0.42-0.5*cos(angle)+0.08*cos(2.0*angle) }
+    }
+}
+
+export function frameSignal(x: ptr<f64>, w: ptr<f64>, out: ptr<f64>, n: i32, size: i32, hop: i32, pad: i32, frames: i32)
+{
+    for t in 0 to frames {
+        let start = t*hop-pad
+        let mut lo = 0
+        let mut hi = size
+        if start < 0 { lo = 0-start }
+        if start+size > n { hi = n-start }
+        if hi > lo {
+            for j in lo to hi { out[t*size+j] = x[start+j]*w[j] }
+        }
+    }
+}
+
+export function synthWindow(w: ptr<f64>, out: ptr<f64>, size: i32, hop: i32)
+{
+    for i in 0 to hop {
+        let mut energy: f64 = 0.0
+        for k in 0 to size/hop {
+            let a = w[k*hop+i]
+            energy = energy+a*a
+        }
+        for k in 0 to size/hop { out[k*hop+i] = w[k*hop+i]/energy }
+    }
+}
+
+export function historyMatrix(y: ptr<f64>, h: ptr<f64>, bins: i32, channels: i32, frames: i32, taps: i32, delay: i32)
+{
+    for f in 0 to bins {
+        for k in 0 to taps*channels {
+            let offset = delay+k/channels
+            if offset < frames {
+                let src = 2*(f*channels+k%channels)*frames
+                let dst = 2*((f*taps*channels+k)*frames+offset)
+                for j in 0 to 2*(frames-offset) { h[dst+j] = y[src+j] }
+            }
+        }
+    }
+}
+
+export function crossBlock(x: ptr<f64>, y: ptr<f64>, weights: ptr<f64>, frames: i32, channels: i32, overlap: i32, first: i32, last: i32)
+{
+    for i in 0 to frames {
+        let mut weight: f64 = 1.0
+        if overlap > 0 {
+            let mut pos = overlap-1
+            if first == 0 && i < pos { pos = i }
+            if last == 0 && frames-i-1 < pos { pos = frames-i-1 }
+            if overlap > 1 { weight = (pos as f64)/((overlap-1) as f64) }
+        }
+        weights[i] = weights[i]+weight
+        for c in 0 to channels {
+            let j = i*channels+c
+            y[j] = y[j]+weight*x[j]
+        }
+    }
+}
+
+export function weightHistory(h: ptr<f64>, w: ptr<f64>, weighted: ptr<f64>, hermitian: ptr<f64>, bins: i32, rows: i32, frames: i32)
+{
+    for f in 0 to bins {
+        for k in 0 to rows {
+            let start = 2*(f*rows+k)*frames
+            for t in 0 to frames {
+                let i = start+2*t
+                let p = w[f*frames+t]
+                weighted[i] = h[i]*p
+                weighted[i+1] = h[i+1]*p
+                hermitian[i] = h[i]
+                hermitian[i+1] = -h[i+1]
+            }
+        }
+    }
+}
