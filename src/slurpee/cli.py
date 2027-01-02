@@ -10,45 +10,71 @@ import soundfile as sf
 from slurpee import envs
 from slurpee.text import collapse_repeats, merge_speaker_transcripts, parse_time, to_srt, to_txt
 
-COMMANDS = {"run", "setup", "doctor"}
+from slurpee.runtime import execute
+
+HELP = {
+    'src': 'YouTube (any yt-dlp) URL or local audio/video file',
+    '--start': 'start of the clip: seconds, M:SS or H:MM:SS',
+    '--end': 'end of the clip: seconds, M:SS or H:MM:SS',
+    '-o': 'output root (default: ./slurped)',
+    '--transcribe': 'whisper transcript',
+    '--midi': 'basic-pitch MIDI',
+    '--analyze': 'tuning/key/mode/tempo',
+    '--midi-engine': 'basic-pitch (fast, one instrument) or yourmt3 (multi-instrument + drums, slower)',
+    '--deecho': 'cepstrum (default, single discrete echo), uvr, uvr-aggressive, or an audio-separator model file',
+    '--dereverb': 'wpe (default), roformer, roformer-gentle, roformer-echo, uvr, or an audio-separator model file',
+    '--separate': 'SAM-Audio text-prompted separation, e.g. "harp"',
+    '--speakers': 'split voices into stems/speaker1.wav ... (pyannote); N = speaker count, omit to detect',
+    '--overlaps': "with --speakers, how to split overlapping speech: auto (test both separators on the recording's own speech and pick one), pyannote (skip the test and SepFormer), sepformer",
+    '--lang': 'language code or auto',
+    '--min-velocity': 'clean.mid velocity floor',
+    '--min-dur': 'clean.mid min note length (s)',
+}
 
 
 def parse(argv):
-    if argv and argv[0] not in COMMANDS and not argv[0].startswith("-"):
-        argv = ["run", *argv]
-    p = argparse.ArgumentParser(prog="slurpee", description="Slurp audio from a URL or file and analyze it.")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    argv = list(argv)
+    parser = argparse.ArgumentParser(prog="slurpee", description="Slurp audio from a URL or file and analyze it.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    run_parser = sub.add_parser("run", help="fetch + process (default when given a URL or file)")
 
-    r = sub.add_parser("run", help="fetch + process (default when given a URL or file)")
-    r.add_argument("src", help="YouTube (any yt-dlp) URL or local audio/video file")
-    r.add_argument("--start", type=parse_time, metavar="TIME", help="start of the clip: seconds, M:SS or H:MM:SS")
-    r.add_argument("--end", type=parse_time, metavar="TIME", help="end of the clip: seconds, M:SS or H:MM:SS")
-    r.add_argument("-o", "--out", default="slurped", help="output root (default: ./slurped)")
-    r.add_argument("--transcribe", action=argparse.BooleanOptionalAction, default=True, help="whisper transcript")
-    r.add_argument("--midi", action=argparse.BooleanOptionalAction, default=True, help="basic-pitch MIDI")
-    r.add_argument("--analyze", action=argparse.BooleanOptionalAction, default=True, help="tuning/key/mode/tempo")
-    r.add_argument("--midi-engine", choices=["basic-pitch", "yourmt3"], default="basic-pitch",
-                   help="basic-pitch (fast, one instrument) or yourmt3 (multi-instrument + drums, slower)")
-    r.add_argument("--deecho", nargs="?", const="cepstrum", metavar="ENGINE",
-                   help="cepstrum (default, single discrete echo), uvr, uvr-aggressive, or an audio-separator model file")
-    r.add_argument("--dereverb", nargs="?", const="wpe", metavar="ENGINE",
-                   help="wpe (default), roformer, roformer-gentle, roformer-echo, uvr, or an audio-separator model file")
-    r.add_argument("--separate", metavar="PROMPT", help='SAM-Audio text-prompted separation, e.g. "harp"')
-    r.add_argument("--speakers", nargs="?", const=0, type=int, metavar="N",
-                   help="split voices into stems/speaker1.wav ... (pyannote); N = speaker count, omit to detect")
-    r.add_argument("--overlaps", choices=["auto", "pyannote", "sepformer"], default="auto",
-                   help="with --speakers, how to split overlapping speech: auto (test both separators on the "
-                        "recording's own speech and pick one), pyannote (skip the test and SepFormer), sepformer")
-    r.add_argument("--whisper-model", default="large-v3-turbo")
-    r.add_argument("--lang", default="auto", help="language code or auto")
-    r.add_argument("--min-velocity", type=int, default=40, help="clean.mid velocity floor")
-    r.add_argument("--min-dur", type=float, default=0.08, help="clean.mid min note length (s)")
+    def add(name, *aliases, **kwargs):
+        run_parser.add_argument(name, *aliases, help=HELP.get(name), **kwargs)
 
-    s = sub.add_parser("setup", help="pre-install backend envs")
-    s.add_argument("envs", nargs="*", default=list(envs.ENVS), choices=list(envs.ENVS))
+    def choices(spec):
+        name, *values = spec.split()
+        add(name, choices=values, default=values[0])
 
-    sub.add_parser("doctor", help="show tool and backend status")
-    return p.parse_args(argv)
+    def default(spec, kind=str):
+        name, value = spec.split()
+        add(name, type=kind, default=kind(value))
+
+    def engine(spec):
+        name, value = spec.split()
+        add(name, nargs="?", const=value, metavar="ENGINE")
+
+    def setup(name):
+        sub.add_parser(name, help="pre-install backend envs").add_argument(
+            "envs", nargs="*", default=list(envs.ENVS), metavar="ENV")
+
+    execute("commandSchema", {
+        "bare": lambda: bool(argv) and argv[0] not in ("run", "setup", "doctor") and not argv[0].startswith("-"),
+        "prependRun": lambda: argv.insert(0, "run"),
+        "source": add, "clock": lambda name: add(name, type=parse_time, metavar="TIME"),
+        "output": lambda value: add("-o", "--out", default=value),
+        "toggle": lambda name: add(name, action=argparse.BooleanOptionalAction, default=True),
+        "choices": choices, "engine": engine, "argument": lambda name: add(name, metavar="PROMPT"),
+        "count": lambda name: add(name, nargs="?", const=0, type=int, metavar="N"),
+        "defaultArg": default, "integer": lambda spec: default(spec, int),
+        "decimal": lambda spec: default(spec, float), "setup": setup,
+        "doctor": lambda name: sub.add_parser(name, help="show tool and backend status") and None,
+    })
+    args = parser.parse_args(argv)
+    if args.cmd == "setup":
+        for name in args.envs:
+            if name not in envs.ENVS:
+                parser.error(f"unknown environment {name!r}, choose from {', '.join(envs.ENVS)}")
+    return args
 
 
 def log(msg):
@@ -65,20 +91,37 @@ def whisper(wav, raw, model, lang):
 def transcribe(wav, workdir, model, lang, turns=None, stems=None):
     """Transcribe `wav`, or with `stems` ({speaker: wav}) each speaker's stem, merged by time."""
     raw = workdir / "transcript.raw.json"
-    if stems:
-        per_speaker = {}
-        for name, stem in stems.items():
-            data, per_speaker[name] = whisper(stem, raw, model, lang)
-            log(f"transcript: {name}: {len(per_speaker[name])} segments")
+    items = list((stems or {}).items())
+    per_speaker = {}
+    data = segs = None
+
+    def stem_pass(i):
+        nonlocal data
+        name, stem = items[i]
+        data, per_speaker[name] = whisper(stem, raw, model, lang)
+        log(f"transcript: {name}: {len(per_speaker[name])} segments")
+
+    def merge():
+        nonlocal segs
         segs = merge_speaker_transcripts(per_speaker, turns)
         dropped = sum(map(len, per_speaker.values())) - len(segs)
         log(f"transcript: {len(segs)} segments from {len(stems)} speakers ({dropped} outside their speaker's turns dropped)")
-    else:
+
+    def original():
+        nonlocal data, segs
         data, segs = whisper(wav, raw, model, lang)
         log(f"transcript: {len(segs)} segments ({len(data['segments']) - len(segs)} repeated dropped)")
-    (workdir / "transcript.json").write_text(json.dumps({**data, "segments": segs}, indent=1))
-    (workdir / "transcript.srt").write_text(to_srt(segs))
-    (workdir / "transcript.txt").write_text(to_txt(segs))
+
+    def write():
+        (workdir / "transcript.json").write_text(json.dumps({**data, "segments": segs}, indent=1))
+        (workdir / "transcript.srt").write_text(to_srt(segs))
+        (workdir / "transcript.txt").write_text(to_txt(segs))
+
+
+    execute("transcriptPasses", {
+        "count": lambda: len(items), "stem": stem_pass, "merge": merge,
+        "original": original, "write": write,
+    })
 
 
 def separator(wav, workdir, engine, kind):
@@ -236,46 +279,76 @@ def report(workdir, info):
 def run(a):
     from slurpee.fetch import fetch
 
-    workdir, src_wav = fetch(a.src, a.out, a.start, a.end)
-    log(f"fetched -> {src_wav}")
-    info = {"source": src_wav.name}
-    turns = stems = None
-    if a.speakers is not None:
+    workdir = src_wav = music = turns = stems = None
+    info = {}
+
+    def fetch_source():
+        nonlocal workdir, src_wav, music
+        workdir, src_wav = fetch(a.src, a.out, a.start, a.end)
+        music = src_wav
+        info["source"] = src_wav.name
+        log(f"fetched -> {src_wav}")
+
+    def split():
+        nonlocal turns, stems
         turns, names, method = speakers(src_wav, workdir, a.speakers, a.overlaps)
         stems = {n: workdir / "stems" / f"{n}.wav" for n in names}
         info["speakers"] = ", ".join(f"stems/{n}.wav" for n in names) + f"; turns in speakers.json; overlaps: {method}"
-    if a.transcribe:
+
+    def transcript():
         transcribe(src_wav, workdir, a.whisper_model, a.lang, turns, stems)
         info["transcript"] = "transcript.txt / .srt / .json" + (", one pass per speaker stem" if stems else "")
-    music = src_wav
-    if a.deecho == "cepstrum":
+
+    def echo_filter():
+        nonlocal music
         music, echo = deecho(music, workdir)
         info["deecho"] = echo or "no echo found"
-    elif a.deecho:
-        music = separator(music, workdir, a.deecho, "deecho")
-        info["deecho"] = f"{music.name} ({a.deecho})"
-    if a.dereverb == "wpe":
+
+    def wpe_filter():
+        nonlocal music
         music = dereverb(music, workdir)
         info["dereverb"] = f"{music.name} (wpe)"
-    elif a.dereverb:
-        music = separator(music, workdir, a.dereverb, "dereverb")
-        info["dereverb"] = f"{music.name} ({a.dereverb})"
-    if a.separate:
+
+    def model_filter(kind):
+        nonlocal music
+        engine = getattr(a, kind)
+        music = separator(music, workdir, engine, kind)
+        info[kind] = f"{music.name} ({engine})"
+
+    def sam():
+        nonlocal music
         music = separate(music, workdir, a.separate)
         info["separate"] = f"stems/{music.name}"
-    if a.midi and a.midi_engine == "yourmt3":
+
+    def yourmt3():
         repo = Path(os.environ.get("SLURPEE_YOURMT3_DIR", envs.home() / "src" / "YourMT3"))
         envs.run_worker("yourmt3", "yourmt3_worker", music, workdir / "midi", repo)
         info["midi"] = f"midi/yourmt3.mid (from {music.name})"
-    elif a.midi:
+
+    def basic_pitch():
         envs.run_worker("music", "midi_worker", music, workdir / "midi", a.min_velocity, a.min_dur)
         info["midi"] = f"midi/raw.mid, midi/clean.mid (from {music.name})"
-    if a.analyze:
+
+    def analyze():
         extra = [workdir / "midi" / "notes.csv"] if a.midi else []
         envs.run_worker("music", "analyze_worker", music, workdir / "analysis.json", *extra)
         info["analysis"] = f"analysis.json (from {music.name})"
-    report(workdir, info)
-    log(f"done -> {workdir}/REPORT.md")
+
+    def finish():
+        report(workdir, info)
+        log(f"done -> {workdir}/REPORT.md")
+
+    execute("commandMain", {
+        "command": lambda name: a.cmd == name, "doctor": doctor,
+        "count": lambda: len(a.envs), "install": lambda i: bool(envs.ensure_env(a.envs[i])),
+        "fetch": fetch_source, "present": lambda key: getattr(a, key) is not None,
+        "enabled": lambda key: bool(getattr(a, key)),
+        "engine": lambda name: name == getattr(a, {"wpe": "dereverb", "cepstrum": "deecho",
+                                                  "yourmt3": "midi_engine"}[name]),
+        "speakers": split, "transcribe": transcript, "deecho": echo_filter, "dereverb": wpe_filter,
+        "separator": model_filter, "separate": sam, "yourmt3": yourmt3, "basicPitch": basic_pitch,
+        "analyze": analyze, "report": finish,
+    })
 
 
 def doctor():
@@ -293,10 +366,4 @@ def doctor():
 
 def main(argv=None):
     a = parse(sys.argv[1:] if argv is None else argv)
-    if a.cmd == "run":
-        run(a)
-    elif a.cmd == "setup":
-        for name in a.envs:
-            envs.ensure_env(name)
-    elif a.cmd == "doctor":
-        doctor()
+    run(a)

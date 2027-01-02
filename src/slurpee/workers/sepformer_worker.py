@@ -10,11 +10,45 @@ from speechbrain.inference.separation import SepformerSeparation
 
 model_dir, out = Path(sys.argv[1]), Path(sys.argv[2])
 out.mkdir(parents=True, exist_ok=True)
-model = SepformerSeparation.from_hparams(source="speechbrain/sepformer-libri2mix", savedir=str(model_dir))
-for f in map(Path, sys.argv[3:]):
-    data, sr = sf.read(f, always_2d=True, dtype="float32")
-    wav = torchaudio.functional.resample(torch.from_numpy(data.mean(1))[None], sr, 8000)
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _flow import execute
+from _audio import mono
+
+files = list(map(Path, sys.argv[3:]))
+
+
+def load(source):
+    global model
+    model = SepformerSeparation.from_hparams(source=source, savedir=str(model_dir))
+
+
+def count():
+    return len(files)
+
+
+def read(i, rate):
+    global wav
+    data, sr = sf.read(files[i], always_2d=True, dtype="float32")
+    wav = torchaudio.functional.resample(torch.from_numpy(mono(data))[None], sr, rate)
+
+
+def infer():
+    global y
     with torch.no_grad():
         y = model.separate_batch(wav)[0].cpu().numpy()
-    sf.write(out / f.name, y, 8000, subtype="FLOAT")
-    print(f"sepformer: {f.name} {len(y) / 8000:.1f} s", file=sys.stderr, flush=True)
+
+
+def write(i, rate):
+    f = files[i]
+    sf.write(out / f.name, y, rate, subtype="FLOAT")
+    print(f"sepformer: {f.name} {len(y) / rate:.1f} s", file=sys.stderr, flush=True)
+
+
+execute("sepformerWorker", {
+    "load": load,
+    "count": count,
+    "read": read,
+    "infer": infer,
+    "write": write,
+})

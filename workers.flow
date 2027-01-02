@@ -1,0 +1,172 @@
+function workerItem(ctx: i64, op: string, index: i32) -> i32
+{
+    return slurpInvoke(ctx, op, "", index, -1)
+}
+
+export function whisperWorker(ctx: i64)
+{
+    slurpOption(ctx, "load", "int8")
+    workerItem(ctx, "transcribe", 5)
+    while slurpStep(ctx, "segment") == 1 {}
+    slurpStep(ctx, "write")
+}
+
+export function separatorWorker(ctx: i64)
+{
+    slurpOption(ctx, "create", "WAV")
+    slurpStep(ctx, "load")
+    let count = slurpStep(ctx, "separate")
+    for i in 0..count {
+        if workerItem(ctx, "emit", i) < 0 { return }
+    }
+}
+
+export function sepformerWorker(ctx: i64)
+{
+    slurpOption(ctx, "load", "speechbrain/sepformer-libri2mix")
+    let count = slurpStep(ctx, "count")
+    for i in 0..count {
+        if slurpInvoke(ctx, "read", "", i, 8000) < 0 { return }
+        if slurpStep(ctx, "infer") < 0 { return }
+        if slurpInvoke(ctx, "write", "", i, 8000) < 0 { return }
+    }
+}
+
+export function speakersWorker(ctx: i64)
+{
+    workerItem(ctx, "read", 16000)
+    slurpOption(ctx, "load", "pyannote/speech-separation-ami-1.0")
+    slurpOption(ctx, "disable", "leakage_removal")
+    if slurpStep(ctx, "cuda") == 1 { slurpOption(ctx, "move", "cuda") }
+    let count = slurpStep(ctx, "infer")
+    for i in 0..count {
+        if workerItem(ctx, "stem", i) < 0 { return }
+    }
+    workerItem(ctx, "turns", 500)
+}
+
+export function midiWorker(ctx: i64)
+{
+    slurpStep(ctx, "predict")
+    slurpOption(ctx, "raw", "raw.mid")
+    slurpOption(ctx, "events", "notes.csv")
+    slurpInvoke(ctx, "spectrum", "", 16000, 64)
+    workerItem(ctx, "clean", 24)
+    slurpOption(ctx, "write", "clean.mid")
+    slurpOption(ctx, "dropped", "clean_dropped.csv")
+}
+
+export function yourmt3Worker(ctx: i64)
+{
+    if slurpStep(ctx, "cached") == 0 { slurpOption(ctx, "download", "mimbres/YourMT3") }
+    slurpOption(ctx, "load", "cpu")
+    slurpStep(ctx, "prepare")
+    let channels = workerItem(ctx, "infer", 8)
+    for i in 0..channels {
+        if workerItem(ctx, "decode", i) < 0 { return }
+    }
+    slurpStep(ctx, "mix")
+    slurpOption(ctx, "write", "yourmt3")
+    slurpOption(ctx, "events", "notes.csv")
+}
+
+export function samWorker(ctx: i64)
+{
+    let mut device = 0
+    if slurpOption(ctx, "available", "cuda") == 1 { device = 1 }
+    elif slurpOption(ctx, "available", "mps") == 1 { device = 2 }
+    let rate = workerItem(ctx, "load", device)
+    if rate <= 0 || rate > 1000000 { return }
+    let n = workerItem(ctx, "read", rate)
+    let overlap = 2 * rate
+    let mut start = 0
+    while start < n {
+        let mut size = n - start
+        if size > 30 * rate { size = 30 * rate }
+        if slurpInvoke(ctx, "infer", "", start, start + size) < 0 { return }
+        if slurpInvoke(ctx, "mix", "", start, overlap) < 0 { return }
+        if device == 2 { slurpStep(ctx, "clear") }
+        if size == n - start { break }
+        start = start + size - overlap
+    }
+    slurpStep(ctx, "write")
+}
+
+export function samMix(target: ptr<f32>, residual: ptr<f32>, weight: ptr<f32>,
+                       t: ptr<f32>, r: ptr<f32>, start: i32, count: i32, overlap: i32, tail: i32)
+{
+    for i in 0..count {
+        let mut w: f32 = 1.0
+        if start > 0 && i < overlap { w = (i as f32) / ((overlap - 1) as f32) }
+        if tail == 1 && count - i <= overlap {
+            let fade = ((count - i - 1) as f32) / ((overlap - 1) as f32)
+            if fade < w { w = fade }
+        }
+        let j = start + i
+        target[j] = target[j] + t[i] * w
+        residual[j] = residual[j] + r[i] * w
+        weight[j] = weight[j] + w
+    }
+}
+
+export function workerMono(input: ptr<f32>, output: ptr<f32>, frames: i32, channels: i32)
+{
+    for i in 0..frames {
+        let mut sum: f32 = 0.0
+        for c in 0..channels { sum = sum + input[i * channels + c] }
+        output[i] = sum / (channels as f32)
+    }
+}
+
+export function speakerStem(source: ptr<f32>, output: ptr<f32>, available: i32, n: i32)
+{
+    let mut peak: f32 = 1.0
+    for i in 0..available {
+        if source[i] > peak { peak = source[i] }
+        if -source[i] > peak { peak = -source[i] }
+    }
+    for i in 0..n {
+        output[i] = 0.0
+        if i < available { output[i] = source[i] / peak }
+    }
+}
+
+export function midiFilter(notes: ptr<f64>, keep: ptr<i32>, n: i32, velocity: i32, duration: f64)
+{
+    for i in 0..n {
+        keep[i] = 0
+        if notes[3*i+2] >= (velocity as f64) && notes[3*i+1] - notes[3*i] >= duration {
+            keep[i] = 1
+        }
+    }
+}
+
+export function samNormalize(target: ptr<f32>, residual: ptr<f32>, weight: ptr<f32>, n: i32)
+{
+    for i in 0..n {
+        let mut w = weight[i]
+        if w < 0.000001 { w = 0.000001 }
+        target[i] = target[i] / w
+        residual[i] = residual[i] / w
+    }
+}
+
+export function segmentStarts(times: ptr<f64>, n: i32, frames: i32, rate: i32)
+{
+    for i in 0..n {
+        times[i] = (frames as f64) * (i as f64) / (rate as f64)
+    }
+}
+
+export function speakerRanks(starts: ptr<f64>, ranks: ptr<i32>, n: i32)
+{
+    for i in 0..n {
+        let mut rank = 1
+        for j in 0..n {
+            if starts[j] < starts[i] || (starts[j] == starts[i] && j < i) {
+                rank = rank + 1
+            }
+        }
+        ranks[i] = rank
+    }
+}

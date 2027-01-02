@@ -1,6 +1,6 @@
 # Schlurpee
 
-A hybrid Flow port of [Slurpee](https://github.com/dfl/slurpee/tree/b95194ab8d472f46e80bb8099f4c935722cb8a1d). The original Python CLI and neural workers remain. The Flow compiler emits C for a shared library loaded through ctypes. Build from the checkout before running. Use an editable install so the workers can find the native library. Tested on Linux x86-64.
+A hybrid Flow port of [Slurpee](https://github.com/dfl/slurpee/tree/b95194ab8d472f46e80bb8099f4c935722cb8a1d). Flow defines the CLI options, dispatches commands and controls seven neural workers. Python still hosts argparse, model APIs and file I/O. The Flow compiler emits C for a shared library loaded through ctypes. Build from the checkout before running. Use an editable install so the workers can find the native library. Tested on Linux x86-64.
 
 ## Reproduce
 
@@ -25,6 +25,18 @@ To analyse a local file without installing any model workers, run
 python src/slurpee/workers/analyze_worker.py input.wav report.json
 SCHLURPEE_FAST=1 python src/slurpee/workers/analyze_worker.py input.wav fast.json
 ```
+
+## Command and worker runtime
+
+[commands.flow](commands.flow) defines the argument schema, pipeline order, engine selection and per-speaker transcription passes. [workers.flow](workers.flow) schedules Whisper, Basic Pitch, YourMT3, SAM Audio, audio-separator, pyannote and SepFormer. It also implements mono conversion, stem normalization and ordering, MIDI filtering, segment timing and SAM overlap-add. Rebuild before running any command, including setup and doctor.
+
+The console entry point and the isolated worker scripts bind Python libraries through [runtime.py](src/slurpee/runtime.py). Each Flow invocation receives its own synchronous callback. The first exception disables subsequent operations and is re-raised on return. The shared object has no link-time dependency on a particular Python version. Model weights and inference still use the upstream packages.
+
+~~~sh
+slurpee doctor
+slurpee input.wav --no-transcribe --no-midi
+slurpee input.wav --no-transcribe --midi-engine basic-pitch
+~~~
 
 ## Implementation
 
@@ -71,6 +83,6 @@ Peak estimator returned C Ionian (major), 117.5 BPM, A4 440.0 Hz.
 
 ## Validation
 
-The 93 tests include mono and stereo WPE comparisons at 16, 44.1 and 48 kHz, float32 and float64 constant-Q reference checks, polyphase conversion including fractional ratios, a 50-second tempo test across batch boundaries, and a worker run with MIDI note weights. The tests use synthetic signals. They do not run pretrained transcription or separation models.
+The tests include mono and stereo WPE comparisons at 16, 44.1 and 48 kHz, float32 and float64 constant-Q reference checks, polyphase conversion including fractional ratios, a 50-second tempo test across batch boundaries, and a worker run with MIDI note weights. The tests use synthetic signals. They do not run pretrained transcription or separation models.
 
 The build concatenates the Flow modules, type-checks with the pinned bootstrap and compiles the generated C at -O3. Rebuild after changing a Flow source. The binary is local to the checkout.

@@ -43,35 +43,74 @@ def _averaged(scores, *a, hamming=False, skip_average=False, **k):
 Inference.aggregate = staticmethod(_averaged)
 
 src, stems, turns_path, count = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4])
-SR = 16000
 
-data, in_sr = sf.read(src, always_2d=True, dtype="float32")
-wav = torch.from_numpy(data.T).mean(0, keepdim=True)
-if in_sr != SR:
-    wav = torchaudio.functional.resample(wav, in_sr, SR)
-n = wav.size(-1)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _flow import execute
+from _audio import mono, normalized, speaker_names
 
-from huggingface_hub.constants import HF_HUB_CACHE  # noqa: E402
 
-# Without cache_dir, pyannote saves the speechbrain embedding model to "None/speechbrain" in the current directory.
-pipeline = Pipeline.from_pretrained("pyannote/speech-separation-ami-1.0", token=True, cache_dir=HF_HUB_CACHE)
-# slurpee uses the separated sources only where speakers overlap (and just before a late-detected entry),
-# so keep them unzeroed outside the diarized turns.
-params = pipeline.parameters(instantiated=True)
-params["separation"]["leakage_removal"] = False
-pipeline.instantiate(params)
-if torch.cuda.is_available():
-    pipeline.to(torch.device("cuda"))
-diarization, sources = pipeline({"waveform": wav, "sample_rate": SR}, num_speakers=count or None)
+def read(rate):
+    global SR, wav, n
+    SR = rate
+    data, in_sr = sf.read(src, always_2d=True, dtype="float32")
+    wav = torch.from_numpy(mono(data))[None]
+    if in_sr != SR:
+        wav = torchaudio.functional.resample(wav, in_sr, SR)
+    n = wav.size(-1)
 
-labels = sorted(diarization.labels(), key=lambda lab: diarization.label_timeline(lab)[0].start)
-names = {lab: f"speaker{i}" for i, lab in enumerate(labels, 1)}
-stems.mkdir(parents=True, exist_ok=True)
-for k, lab in enumerate(diarization.labels()):
-    y = np.zeros(n, dtype=np.float32)
-    s = sources.data[:n, k]
-    y[: len(s)] = s
-    sf.write(stems / f"{names[lab]}.wav", y / max(1.0, float(np.abs(y).max())), SR)
-turns = [{"start": round(t.start, 3), "end": round(t.end, 3), "speaker": names[lab]}
-         for t, _, lab in diarization.support(collar=0.5).itertracks(yield_label=True)]
-turns_path.write_text(json.dumps({"sample_rate": SR, "turns": turns}, indent=1))
+
+def load(model_id):
+    global pipeline
+    from huggingface_hub.constants import HF_HUB_CACHE  # noqa: E402
+
+    # Without cache_dir, pyannote saves the speechbrain embedding model to "None/speechbrain" in the current directory.
+    pipeline = Pipeline.from_pretrained(model_id, token=True, cache_dir=HF_HUB_CACHE)
+    # slurpee uses the separated sources only where speakers overlap (and just before a late-detected entry),
+    # so keep them unzeroed outside the diarized turns.
+
+
+def disable(key):
+    params = pipeline.parameters(instantiated=True)
+    params["separation"][key] = False
+    pipeline.instantiate(params)
+
+
+def cuda():
+    return torch.cuda.is_available()
+
+
+def move(device):
+    pipeline.to(torch.device(device))
+
+
+def infer():
+    global diarization, sources, names
+    diarization, sources = pipeline({"waveform": wav, "sample_rate": SR}, num_speakers=count or None)
+
+    names = speaker_names(diarization)
+    stems.mkdir(parents=True, exist_ok=True)
+    return len(names)
+
+
+def stem(k):
+    lab = diarization.labels()[k]
+    y = normalized(sources.data[:, k], n)
+    sf.write(stems / f"{names[lab]}.wav", y, SR)
+
+
+def turns(collar_ms):
+    turns = [{"start": round(t.start, 3), "end": round(t.end, 3), "speaker": names[lab]}
+             for t, _, lab in diarization.support(collar=collar_ms / 1000).itertracks(yield_label=True)]
+    turns_path.write_text(json.dumps({"sample_rate": SR, "turns": turns}, indent=1))
+
+
+execute("speakersWorker", {
+    "read": read,
+    "load": load,
+    "disable": disable,
+    "cuda": cuda,
+    "move": move,
+    "infer": infer,
+    "stem": stem,
+    "turns": turns,
+})

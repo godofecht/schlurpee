@@ -1,0 +1,83 @@
+extern "C" {
+    function slurpInvoke(ctx: i64, op: string, value: string, a: i32, b: i32) -> i32
+}
+
+function slurpStep(ctx: i64, op: string) -> i32
+{
+    return slurpInvoke(ctx, op, "", -1, -1)
+}
+
+function slurpOption(ctx: i64, op: string, value: string) -> i32
+{
+    return slurpInvoke(ctx, op, value, -1, -1)
+}
+
+export function commandSchema(ctx: i64)
+{
+    if slurpStep(ctx, "bare") == 1 { slurpStep(ctx, "prependRun") }
+    slurpOption(ctx, "source", "src")
+    slurpOption(ctx, "clock", "--start")
+    slurpOption(ctx, "clock", "--end")
+    slurpOption(ctx, "output", "slurped")
+    slurpOption(ctx, "toggle", "--transcribe")
+    slurpOption(ctx, "toggle", "--midi")
+    slurpOption(ctx, "toggle", "--analyze")
+    slurpOption(ctx, "choices", "--midi-engine basic-pitch yourmt3")
+    slurpOption(ctx, "engine", "--deecho cepstrum")
+    slurpOption(ctx, "engine", "--dereverb wpe")
+    slurpOption(ctx, "argument", "--separate")
+    slurpOption(ctx, "count", "--speakers")
+    slurpOption(ctx, "choices", "--overlaps auto pyannote sepformer")
+    slurpOption(ctx, "defaultArg", "--whisper-model large-v3-turbo")
+    slurpOption(ctx, "defaultArg", "--lang auto")
+    slurpOption(ctx, "integer", "--min-velocity 40")
+    slurpOption(ctx, "decimal", "--min-dur 0.08")
+    slurpOption(ctx, "setup", "setup")
+    slurpOption(ctx, "doctor", "doctor")
+}
+
+export function commandMain(ctx: i64)
+{
+    if slurpOption(ctx, "command", "doctor") == 1 {
+        slurpStep(ctx, "doctor")
+        return
+    }
+    if slurpOption(ctx, "command", "setup") == 1 {
+        let count = slurpStep(ctx, "count")
+        for i in 0..count {
+            if slurpInvoke(ctx, "install", "", i, -1) < 0 { return }
+        }
+        return
+    }
+    if slurpStep(ctx, "fetch") < 0 { return }
+    if slurpOption(ctx, "present", "speakers") == 1 { slurpStep(ctx, "speakers") }
+    if slurpOption(ctx, "enabled", "transcribe") == 1 { slurpStep(ctx, "transcribe") }
+    if slurpOption(ctx, "enabled", "deecho") == 1 {
+        if slurpOption(ctx, "engine", "cepstrum") == 1 { slurpStep(ctx, "deecho") }
+        else { slurpOption(ctx, "separator", "deecho") }
+    }
+    if slurpOption(ctx, "enabled", "dereverb") == 1 {
+        if slurpOption(ctx, "engine", "wpe") == 1 { slurpStep(ctx, "dereverb") }
+        else { slurpOption(ctx, "separator", "dereverb") }
+    }
+    if slurpOption(ctx, "enabled", "separate") == 1 { slurpStep(ctx, "separate") }
+    if slurpOption(ctx, "enabled", "midi") == 1 {
+        if slurpOption(ctx, "engine", "yourmt3") == 1 { slurpStep(ctx, "yourmt3") }
+        else { slurpStep(ctx, "basicPitch") }
+    }
+    if slurpOption(ctx, "enabled", "analyze") == 1 { slurpStep(ctx, "analyze") }
+    slurpStep(ctx, "report")
+}
+
+export function transcriptPasses(ctx: i64)
+{
+    let count = slurpStep(ctx, "count")
+    if count == 0 { slurpStep(ctx, "original") }
+    if count > 0 {
+        for i in 0..count {
+            if slurpInvoke(ctx, "stem", "", i, -1) < 0 { return }
+        }
+        slurpStep(ctx, "merge")
+    }
+    slurpStep(ctx, "write")
+}

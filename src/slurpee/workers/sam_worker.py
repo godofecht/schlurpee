@@ -14,41 +14,69 @@ import soundfile as sf  # noqa: E402
 import torch  # noqa: E402
 import torchaudio  # noqa: E402
 from sam_audio import SAMAudio, SAMAudioProcessor  # noqa: E402
-device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
-model = SAMAudio.from_pretrained(model_id).eval().to(device)
-processor = SAMAudioProcessor.from_pretrained(model_id)
-sr = processor.audio_sampling_rate
+import ctypes as ct
+import numpy as np
+from _flow import execute, lib
+from _audio import mono
 
-data, in_sr = sf.read(src, always_2d=True, dtype="float32")
-wav = torch.from_numpy(data.T).mean(0, keepdim=True)
-if in_sr != sr:
-    wav = torchaudio.functional.resample(wav, in_sr, sr)
-n = wav.size(-1)
-chunk, overlap = int(30 * sr), int(2 * sr)
-fade = torch.linspace(0, 1, overlap)
-target, residual, weight = torch.zeros(n), torch.zeros(n), torch.zeros(n)
-start = 0
-while start < n:
-    end = min(start + chunk, n)
+buffer = np.ctypeslib.ndpointer(np.float32, ndim=1, flags="C_CONTIGUOUS,ALIGNED")
+lib.samMix.argtypes = [buffer] * 5 + [ct.c_int32] * 4
+lib.samMix.restype = None
+lib.samNormalize.argtypes = [buffer] * 3 + [ct.c_int32]
+lib.samNormalize.restype = None
+
+
+def available(name):
+    return (torch.cuda if name == "cuda" else torch.backends.mps).is_available()
+
+
+def load(index):
+    global model, processor, device
+    device = ("cpu", "cuda", "mps")[index]
+    model = SAMAudio.from_pretrained(model_id).eval().to(device)
+    processor = SAMAudioProcessor.from_pretrained(model_id)
+    rate = processor.audio_sampling_rate
+    if not 0 < rate <= 1000000:
+        raise ValueError("invalid SAM sample rate")
+    return rate
+
+
+def read(rate):
+    global sr, wav, target, residual, weight
+    sr = rate
+    data, in_sr = sf.read(src, always_2d=True, dtype="float32")
+    wav = torch.from_numpy(mono(data))[None]
+    if in_sr != sr:
+        wav = torchaudio.functional.resample(wav, in_sr, sr)
+    n = wav.size(-1)
+    target, residual, weight = np.zeros((3, n), dtype=np.float32)
+    return n
+
+
+def infer(start, end):
+    global t, r, more
     batch = processor(audios=[wav[:, start:end]], descriptions=[description]).to(device)
     with torch.inference_mode():
         res = model.separate(batch, predict_spans=False, reranking_candidates=1)
-    t = res.target[0].float().cpu().reshape(-1)[: end - start]
-    r = res.residual[0].float().cpu().reshape(-1)[: end - start]
-    w = torch.ones(len(t))
-    if start > 0:
-        w[:overlap] = fade[: len(w)]
-    if end < n:
-        w[-overlap:] = torch.minimum(w[-overlap:], fade.flip(0))
-    target[start : start + len(t)] += t * w
-    residual[start : start + len(t)] += r * w
-    weight[start : start + len(t)] += w
-    print(f"sam: {end / sr:6.1f}s / {n / sr:.1f}s", file=sys.stderr, flush=True)
-    if device == "mps":
-        torch.mps.empty_cache()
-    if end == n:
-        break
-    start = end - overlap
-weight = weight.clamp_min(1e-6)
-sf.write(target_path, (target / weight).numpy(), sr)
-sf.write(residual_path, (residual / weight).numpy(), sr)
+    t, r = [x[0].float().cpu().reshape(-1)[:end-start].contiguous().numpy()
+            for x in (res.target, res.residual)]
+    more = end < len(weight)
+    print(f"sam: {end / sr:6.1f}s / {len(weight) / sr:.1f}s", file=sys.stderr, flush=True)
+
+
+def mix(start, overlap):
+    if len(t) != len(r) or start + len(t) > len(weight):
+        raise ValueError("inconsistent SAM output lengths")
+    lib.samMix(target, residual, weight, t, r, start, len(t), overlap, more)
+
+
+def write():
+    lib.samNormalize(target, residual, weight, len(weight))
+    sf.write(target_path, target, sr)
+    sf.write(residual_path, residual, sr)
+
+
+execute("samWorker", {
+    "available": available, "load": load, "read": read, "infer": infer,
+    "mix": mix, "clear": lambda: torch.mps.empty_cache(), "write": write,
+})
