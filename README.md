@@ -1,5 +1,7 @@
 # Schlurpee
 
+See the [Python-free native target](native/README.md) for Basic Pitch MIDI, note CSV and whisper.cpp transcription. The full pipeline below still requires Python.
+
 A hybrid Flow port of [Slurpee](https://github.com/dfl/slurpee/tree/b95194ab8d472f46e80bb8099f4c935722cb8a1d). Flow defines the CLI options, dispatches commands and controls seven neural workers. Python still hosts argparse, model APIs and file I/O. The Flow compiler emits C for a shared library loaded through ctypes. Build from the checkout before running. Use an editable install so the workers can find the native library. Tested on Linux x86-64.
 
 ## Reproduce

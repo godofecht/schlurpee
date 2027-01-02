@@ -1,0 +1,113 @@
+extern "C" {
+    function transcribeFile(path: string, model: string, output: string) -> i32
+    function midiByte(value: i32)
+    function openPitch(path: string)
+    function pitchWindow(audio: ptr<f32>, notes: ptr<f32>, onsets: ptr<f32>)
+    function decodeFile(path: string)
+    function readSamples(audio: ptr<f32>, offset: i32, count: i32) -> i32
+    function finishAudio() -> i32
+    function emitNote(start: f64, end: f64, pitch: i32, velocity: i32)
+    function csvHeader()
+    function sameArg(a: string, b: string) -> i32
+}
+
+function endVoice(k: i32, frame: i32, state: ptr<i32>, sums: ptr<f32>)
+{
+    let first = state[k] - 1
+    let duration = frame - first
+    if first >= 0 && duration >= 7 {
+        let velocity = ((127.0 * (sums[k] as f64) / (duration as f64) + 0.5) as i32)
+        emitNote((first as f64) / 86.0, (frame as f64) / 86.0, k + 21, velocity)
+    }
+    state[k] = 0
+    sums[k] = 0.0
+}
+
+export function nativeCommand(argc: i32, cmd: string, path: string, model: string, output: string,
+    audio: ptr<f32>, notes: ptr<f32>, onsets: ptr<f32>, state: ptr<i32>, sums: ptr<f32>) -> i32
+{
+    if argc == 5 && sameArg(cmd, "transcribe") == 1 { return transcribeFile(path, model, output) }
+    if argc != 4 || (sameArg(cmd, "midi") == 0 && sameArg(cmd, "notes") == 0) { return 2 }
+    decodeFile(path)
+    openPitch(model)
+    if sameArg(cmd, "notes") == 1 { csvHeader() }
+    let mut offset = 3840
+    let mut frame = 0
+    let mut samples: i64 = 0
+    while true {
+        if frame > 268435000 { return 1 }
+        let n = readSamples(audio, offset, 43844 - offset)
+        samples = samples + (n as i64)
+        if samples * 86 <= (frame as i64) * 22050 { break }
+        for i in (offset+n)..43844 { audio[i] = 0.0 }
+        pitchWindow(audio, notes, onsets)
+        for t in 15..157 {
+            if ((frame as i64) + 1) * 22050 > samples * 86 { break }
+            for k in 0..88 {
+                let j = t * 88 + k
+                let score = notes[j]
+                if state[k] > 0 && (score < 0.3 || (onsets[j] >= 0.5 && state[k+88] == 0)) {
+                    endVoice(k, frame, state, sums)
+                }
+                state[k+88] = 0
+                if onsets[j] >= 0.5 { state[k+88] = 1 }
+                if score >= 0.3 {
+                    if state[k] == 0 { state[k] = frame + 1 }
+                    sums[k] = sums[k] + score
+                }
+            }
+            frame = frame + 1
+        }
+        if n + offset < 43844 { break }
+        for i in 0..7680 { audio[i] = audio[36164+i] }
+        offset = 7680
+    }
+    for k in 0..88 { endVoice(k, frame, state, sums) }
+    return finishAudio()
+}
+
+function writeWord(x: i32)
+{
+    midiByte((x >> 24) & 255)
+    midiByte((x >> 16) & 255)
+    midiByte((x >> 8) & 255)
+    midiByte(x & 255)
+}
+
+function writeDelta(x: i32)
+{
+    if x >= 2097152 { midiByte(128 + ((x >> 21) & 127)) }
+    if x >= 16384 { midiByte(128 + ((x >> 14) & 127)) }
+    if x >= 128 { midiByte(128 + ((x >> 7) & 127)) }
+    midiByte(x & 127)
+}
+
+export function writeTrack(events: ptr<i32>, count: i32)
+{
+    writeWord(1297377380)
+    writeWord(6)
+    writeWord(1)
+    midiByte(0)
+    midiByte(43)
+    writeWord(1297379947)
+    let mut length = 4
+    let mut previous = 0
+    for i in 0..count {
+        let delta = events[3*i] - previous
+        length = length + 4
+        if delta >= 128 { length = length + 1 }
+        if delta >= 16384 { length = length + 1 }
+        if delta >= 2097152 { length = length + 1 }
+        previous = events[3*i]
+    }
+    writeWord(length)
+    previous = 0
+    for i in 0..count {
+        writeDelta(events[3*i] - previous)
+        previous = events[3*i]
+        midiByte(144)
+        midiByte(events[3*i+1])
+        midiByte(events[3*i+2])
+    }
+    writeWord(16723712)
+}
